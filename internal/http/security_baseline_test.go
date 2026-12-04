@@ -87,6 +87,7 @@ func TestSecurityBaselineProtectedEndpointsRequireSession(t *testing.T) {
 		"/api/v1/stats/timeseries?period=1h",
 		"/api/v1/flows",
 		"/api/v1/telegram/link",
+		"/api/v1/telegram/notification-settings",
 	}
 	for _, path := range paths {
 		req := httptest.NewRequest(http.MethodGet, path, nil)

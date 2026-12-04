@@ -22,10 +22,11 @@ import (
 
 type memTelegramStore struct {
 	*memUserStore
-	mu     sync.Mutex
-	tokens map[string]domain.TelegramLinkToken
-	links  map[uuid.UUID]domain.UserTelegramLink
-	byTG   map[int64]uuid.UUID
+	mu       sync.Mutex
+	tokens   map[string]domain.TelegramLinkToken
+	links    map[uuid.UUID]domain.UserTelegramLink
+	byTG     map[int64]uuid.UUID
+	settings map[uuid.UUID]domain.UserNotificationSettings
 }
 
 func newMemTelegramStore() *memTelegramStore {
@@ -34,6 +35,7 @@ func newMemTelegramStore() *memTelegramStore {
 		tokens:       map[string]domain.TelegramLinkToken{},
 		links:        map[uuid.UUID]domain.UserTelegramLink{},
 		byTG:         map[int64]uuid.UUID{},
+		settings:     map[uuid.UUID]domain.UserNotificationSettings{},
 	}
 }
 
@@ -99,6 +101,26 @@ func (m *memTelegramStore) DeleteTelegramLinkByTelegramUserID(ctx context.Contex
 	delete(m.links, userID)
 	delete(m.byTG, telegramUserID)
 	return 1, nil
+}
+
+func (m *memTelegramStore) GetUserNotificationSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.settings[userID]
+	if !ok {
+		return domain.UserNotificationSettings{}, pgx.ErrNoRows
+	}
+	return s, nil
+}
+
+func (m *memTelegramStore) UpsertUserNotificationSettings(ctx context.Context, settings domain.UserNotificationSettings) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.settings[settings.UserID]; ok {
+		settings.CreatedAt = existing.CreatedAt
+	}
+	m.settings[settings.UserID] = settings
+	return settings, nil
 }
 
 func (m *memTelegramStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
@@ -340,5 +362,131 @@ func TestTelegramLinkStatusRequiresSession(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestTelegramNotificationSettingsUnauthorized(t *testing.T) {
+	r, _, _, _ := telegramTestRouter(t, "ndr_bot")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/telegram/notification-settings", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestTelegramNotificationSettingsGetPutAndCSRF(t *testing.T) {
+	r, authSvc, store, tgSvc := telegramTestRouter(t, "ndr_bot")
+	token := registerSession(t, authSvc)
+
+	getReq := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/telegram/notification-settings", nil), token)
+	gw := httptest.NewRecorder()
+	r.ServeHTTP(gw, getReq)
+	if gw.Code != http.StatusOK {
+		t.Fatalf("get status=%d body=%s", gw.Code, gw.Body.String())
+	}
+	var got struct {
+		TelegramLinked  bool   `json:"telegram_linked"`
+		TelegramEnabled bool   `json:"telegram_enabled"`
+		MinSeverity     string `json:"min_severity"`
+		Effective       struct {
+			CanReceive bool    `json:"can_receive"`
+			Reason     *string `json:"reason"`
+		} `json:"effective"`
+	}
+	decodeData(t, gw.Body.Bytes(), &got)
+	if got.TelegramLinked || !got.TelegramEnabled || got.MinSeverity != "HIGH" {
+		t.Fatalf("defaults dto=%+v", got)
+	}
+	if got.Effective.CanReceive || got.Effective.Reason == nil || *got.Effective.Reason != "not_linked" {
+		t.Fatalf("effective=%+v", got.Effective)
+	}
+
+	putNoCSRF := withSessionCookie(
+		httptest.NewRequest(http.MethodPut, "/api/v1/telegram/notification-settings",
+			bytes.NewBufferString(`{"telegram_enabled":false,"min_severity":"MEDIUM"}`)),
+		token,
+	)
+	putNoCSRF.Header.Set("Content-Type", "application/json")
+	pw := httptest.NewRecorder()
+	r.ServeHTTP(pw, putNoCSRF)
+	if pw.Code != http.StatusForbidden {
+		t.Fatalf("put without CSRF status=%d body=%s", pw.Code, pw.Body.String())
+	}
+
+	putBad := withCSRFOrigin(withSessionCookie(
+		httptest.NewRequest(http.MethodPut, "/api/v1/telegram/notification-settings",
+			bytes.NewBufferString(`{"telegram_enabled":true,"min_severity":"ULTRA"}`)),
+		token,
+	))
+	putBad.Header.Set("Content-Type", "application/json")
+	bw := httptest.NewRecorder()
+	r.ServeHTTP(bw, putBad)
+	if bw.Code != http.StatusBadRequest {
+		t.Fatalf("invalid severity status=%d body=%s", bw.Code, bw.Body.String())
+	}
+
+	putOK := withCSRFOrigin(withSessionCookie(
+		httptest.NewRequest(http.MethodPut, "/api/v1/telegram/notification-settings",
+			bytes.NewBufferString(`{"telegram_enabled":false,"min_severity":"MEDIUM"}`)),
+		token,
+	))
+	putOK.Header.Set("Content-Type", "application/json")
+	ow := httptest.NewRecorder()
+	r.ServeHTTP(ow, putOK)
+	if ow.Code != http.StatusOK {
+		t.Fatalf("put status=%d body=%s", ow.Code, ow.Body.String())
+	}
+	decodeData(t, ow.Body.Bytes(), &got)
+	if got.TelegramEnabled || got.MinSeverity != "MEDIUM" {
+		t.Fatalf("after put dto=%+v", got)
+	}
+
+	su, err := authSvc.ResolveSession(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := "settings-http-token-llllllllllllllllllll"
+	_, _ = store.CreateTelegramLinkToken(context.Background(), domain.TelegramLinkToken{
+		ID: uuid.New(), UserID: su.User.ID, TokenHash: appauth.HashSessionToken(raw),
+		ExpiresAt: time.Now().UTC().Add(10 * time.Minute), CreatedAt: time.Now().UTC(),
+	})
+	if _, err := tgSvc.ConsumeTelegramLinkToken(context.Background(), raw, 4242, 4243); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+
+	putOn := withCSRFOrigin(withSessionCookie(
+		httptest.NewRequest(http.MethodPut, "/api/v1/telegram/notification-settings",
+			bytes.NewBufferString(`{"telegram_enabled":true,"min_severity":"HIGH"}`)),
+		token,
+	))
+	putOn.Header.Set("Content-Type", "application/json")
+	onw := httptest.NewRecorder()
+	r.ServeHTTP(onw, putOn)
+	if onw.Code != http.StatusOK {
+		t.Fatalf("put on status=%d body=%s", onw.Code, onw.Body.String())
+	}
+	decodeData(t, onw.Body.Bytes(), &got)
+	if !got.TelegramLinked || !got.TelegramEnabled || !got.Effective.CanReceive || got.Effective.Reason != nil {
+		t.Fatalf("linked enabled dto=%+v", got)
+	}
+
+	// Isolation: second user keeps defaults and cannot see first user's persisted values via own GET.
+	reg2, fieldErrs, err := authSvc.Register(context.Background(), "Tester2", "Test2", uniqueLogin("set2"), "password-15chars")
+	if err != nil || len(fieldErrs) > 0 {
+		t.Fatalf("register second user: err=%v fields=%v", err, fieldErrs)
+	}
+	token2 := reg2.RawToken
+	get2 := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/telegram/notification-settings", nil), token2)
+	g2 := httptest.NewRecorder()
+	r.ServeHTTP(g2, get2)
+	var other struct {
+		MinSeverity     string `json:"min_severity"`
+		TelegramEnabled bool   `json:"telegram_enabled"`
+		TelegramLinked  bool   `json:"telegram_linked"`
+	}
+	decodeData(t, g2.Body.Bytes(), &other)
+	if other.MinSeverity != "HIGH" || !other.TelegramEnabled || other.TelegramLinked {
+		t.Fatalf("second user isolation failed: %+v", other)
 	}
 }

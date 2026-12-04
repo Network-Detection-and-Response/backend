@@ -44,17 +44,19 @@ func (m *memOutbox) last() string {
 }
 
 type botMemStore struct {
-	mu     sync.Mutex
-	tokens map[string]domain.TelegramLinkToken
-	links  map[uuid.UUID]domain.UserTelegramLink
-	byTG   map[int64]uuid.UUID
+	mu       sync.Mutex
+	tokens   map[string]domain.TelegramLinkToken
+	links    map[uuid.UUID]domain.UserTelegramLink
+	byTG     map[int64]uuid.UUID
+	settings map[uuid.UUID]domain.UserNotificationSettings
 }
 
 func newBotMemStore() *botMemStore {
 	return &botMemStore{
-		tokens: map[string]domain.TelegramLinkToken{},
-		links:  map[uuid.UUID]domain.UserTelegramLink{},
-		byTG:   map[int64]uuid.UUID{},
+		tokens:   map[string]domain.TelegramLinkToken{},
+		links:    map[uuid.UUID]domain.UserTelegramLink{},
+		byTG:     map[int64]uuid.UUID{},
+		settings: map[uuid.UUID]domain.UserNotificationSettings{},
 	}
 }
 
@@ -120,6 +122,26 @@ func (m *botMemStore) DeleteTelegramLinkByTelegramUserID(ctx context.Context, te
 	delete(m.links, uid)
 	delete(m.byTG, telegramUserID)
 	return 1, nil
+}
+
+func (m *botMemStore) GetUserNotificationSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.settings[userID]
+	if !ok {
+		return domain.UserNotificationSettings{}, pgx.ErrNoRows
+	}
+	return s, nil
+}
+
+func (m *botMemStore) UpsertUserNotificationSettings(ctx context.Context, settings domain.UserNotificationSettings) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.settings[settings.UserID]; ok {
+		settings.CreatedAt = existing.CreatedAt
+	}
+	m.settings[settings.UserID] = settings
+	return settings, nil
 }
 
 func (m *botMemStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {

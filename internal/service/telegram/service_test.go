@@ -17,19 +17,21 @@ import (
 )
 
 type memLinkStore struct {
-	mu      sync.Mutex
-	tokens  map[string]domain.TelegramLinkToken // key = string(hash)
-	byID    map[uuid.UUID]string
-	links   map[uuid.UUID]domain.UserTelegramLink // by user_id
-	byTG    map[int64]uuid.UUID
+	mu       sync.Mutex
+	tokens   map[string]domain.TelegramLinkToken // key = string(hash)
+	byID     map[uuid.UUID]string
+	links    map[uuid.UUID]domain.UserTelegramLink // by user_id
+	byTG     map[int64]uuid.UUID
+	settings map[uuid.UUID]domain.UserNotificationSettings
 }
 
 func newMemLinkStore() *memLinkStore {
 	return &memLinkStore{
-		tokens: map[string]domain.TelegramLinkToken{},
-		byID:   map[uuid.UUID]string{},
-		links:  map[uuid.UUID]domain.UserTelegramLink{},
-		byTG:   map[int64]uuid.UUID{},
+		tokens:   map[string]domain.TelegramLinkToken{},
+		byID:     map[uuid.UUID]string{},
+		links:    map[uuid.UUID]domain.UserTelegramLink{},
+		byTG:     map[int64]uuid.UUID{},
+		settings: map[uuid.UUID]domain.UserNotificationSettings{},
 	}
 }
 
@@ -97,6 +99,26 @@ func (m *memLinkStore) DeleteTelegramLinkByTelegramUserID(ctx context.Context, t
 	delete(m.links, userID)
 	delete(m.byTG, telegramUserID)
 	return 1, nil
+}
+
+func (m *memLinkStore) GetUserNotificationSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.settings[userID]
+	if !ok {
+		return domain.UserNotificationSettings{}, pgx.ErrNoRows
+	}
+	return s, nil
+}
+
+func (m *memLinkStore) UpsertUserNotificationSettings(ctx context.Context, settings domain.UserNotificationSettings) (domain.UserNotificationSettings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.settings[settings.UserID]; ok {
+		settings.CreatedAt = existing.CreatedAt
+	}
+	m.settings[settings.UserID] = settings
+	return settings, nil
 }
 
 func (m *memLinkStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
@@ -401,4 +423,68 @@ func TestUnlinkAndStatus(t *testing.T) {
 		t.Fatalf("expected unlinked, err=%v linked=%v", err, st.Linked)
 	}
 	// Other users unaffected (none existed).
+}
+
+func TestNotificationSettingsDefaultsAndUpdate(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+
+	view, err := svc.GetNotificationSettings(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.TelegramLinked || view.CanReceive || view.Reason != "not_linked" {
+		t.Fatalf("unlinked defaults view=%+v", view)
+	}
+	if !view.TelegramEnabled || view.MinSeverity != domain.SeverityHigh {
+		t.Fatalf("product defaults missing: %+v", view)
+	}
+	if _, ok := store.settings[userID]; ok {
+		t.Fatal("GET must not persist defaults")
+	}
+
+	updated, err := svc.UpdateNotificationSettings(context.Background(), userID, false, domain.SeverityMedium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.TelegramEnabled || updated.MinSeverity != domain.SeverityMedium || updated.Reason != "not_linked" {
+		t.Fatalf("updated view=%+v", updated)
+	}
+
+	_, err = svc.UpdateNotificationSettings(context.Background(), userID, true, "NOPE")
+	if !errors.Is(err, telegramsvc.ErrInvalidMinSeverity) {
+		t.Fatalf("expected invalid severity, got %v", err)
+	}
+
+	raw := "settings-link-token-kkkkkkkkkkkkkkkkkkkk"
+	svc.NewToken = func() (string, []byte, error) {
+		return raw, appauth.HashSessionToken(raw), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), raw, 9001, 9002); err != nil {
+		t.Fatal(err)
+	}
+
+	enabled, err := svc.UpdateNotificationSettings(context.Background(), userID, true, domain.SeverityCritical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enabled.TelegramLinked || !enabled.CanReceive || enabled.Reason != "" {
+		t.Fatalf("linked enabled view=%+v", enabled)
+	}
+
+	other := uuid.New()
+	otherView, err := svc.GetNotificationSettings(context.Background(), other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherView.MinSeverity != domain.SeverityHigh || !otherView.TelegramEnabled {
+		t.Fatalf("other user must keep defaults, got %+v", otherView)
+	}
+	if _, ok := store.settings[other]; ok {
+		t.Fatal("other user must not inherit persisted settings")
+	}
 }

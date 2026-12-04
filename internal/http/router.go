@@ -20,17 +20,17 @@ import (
 
 // Dependencies wired into the HTTP layer.
 type Dependencies struct {
-	Config           config.Config
-	Log              *slog.Logger
-	DB               handlers.DBPinger
-	FlowEnqueuer     handlers.FlowEnqueuer
-	FlowListService  *flows.Service
-	IncidentService  *incidents.Service
-	TopologyService  *topology.Service
-	StatsService     *stats.Service
-	AuthService      *authsvc.Service
-	TelegramService  *telegramsvc.Service
-	Realtime         *realtime.Hub
+	Config          config.Config
+	Log             *slog.Logger
+	DB              handlers.DBPinger
+	FlowEnqueuer    handlers.FlowEnqueuer
+	FlowListService *flows.Service
+	IncidentService *incidents.Service
+	TopologyService *topology.Service
+	StatsService    *stats.Service
+	AuthService     *authsvc.Service
+	TelegramService *telegramsvc.Service
+	Realtime        *realtime.Hub
 }
 
 // NewRouter builds the Gin engine with health, auth, flows, incidents, topology, stats and WebSocket.
@@ -144,6 +144,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			secured.POST("/telegram/link-token", csrf, tg.CreateLinkToken)
 			secured.GET("/telegram/link", tg.GetLink)
 			secured.DELETE("/telegram/link", csrf, tg.DeleteLink)
+			secured.GET("/telegram/notification-settings", tg.GetNotificationSettings)
+			secured.PUT("/telegram/notification-settings", csrf, tg.UpdateNotificationSettings)
 		}
 	}
 

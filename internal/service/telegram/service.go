@@ -22,9 +22,10 @@ var (
 	ErrTelegramUserTaken        = errors.New("telegram user already linked to another account")
 	ErrUserAlreadyLinked        = errors.New("user already has a telegram link")
 	ErrAlreadyLinked            = errors.New("telegram already linked for this user")
+	ErrInvalidMinSeverity       = errors.New("invalid min_severity")
 )
 
-// LinkStore persists link tokens and Telegram bindings.
+// LinkStore persists link tokens, Telegram bindings, and notification settings.
 type LinkStore interface {
 	InvalidateUnusedTelegramLinkTokens(ctx context.Context, userID uuid.UUID, usedAt time.Time) error
 	CreateTelegramLinkToken(ctx context.Context, token domain.TelegramLinkToken) (domain.TelegramLinkToken, error)
@@ -32,6 +33,8 @@ type LinkStore interface {
 	DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (int64, error)
 	GetTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (domain.UserTelegramLink, error)
 	DeleteTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (int64, error)
+	GetUserNotificationSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error)
+	UpsertUserNotificationSettings(ctx context.Context, settings domain.UserNotificationSettings) (domain.UserNotificationSettings, error)
 	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
 }
 
@@ -46,12 +49,12 @@ type TxConsumer func(
 
 // Service issues one-time link tokens and consumes them for Telegram binding.
 type Service struct {
-	Store         LinkStore
-	BotUsername   string
-	LinkTokenTTL  time.Duration
-	Now           func() time.Time
-	NewToken      func() (raw string, hash []byte, err error)
-	ConsumeInTx   TxConsumer
+	Store        LinkStore
+	BotUsername  string
+	LinkTokenTTL time.Duration
+	Now          func() time.Time
+	NewToken     func() (raw string, hash []byte, err error)
+	ConsumeInTx  TxConsumer
 }
 
 // NewService builds a Telegram linking service.
@@ -185,6 +188,103 @@ func (s *Service) UnlinkByTelegramUserID(ctx context.Context, telegramUserID int
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// NotificationSettingsView is the API-facing settings snapshot for the current user.
+type NotificationSettingsView struct {
+	TelegramLinked  bool
+	TelegramEnabled bool
+	MinSeverity     string
+	CanReceive      bool
+	Reason          string // empty when CanReceive; otherwise not_linked / disabled
+}
+
+// GetNotificationSettings returns persisted settings or product defaults (no write on GET).
+// User ID must come from the session — never from the request body.
+func (s *Service) GetNotificationSettings(ctx context.Context, userID uuid.UUID) (NotificationSettingsView, error) {
+	if userID == uuid.Nil {
+		return NotificationSettingsView{}, ErrTokenInvalid
+	}
+	settings, err := s.loadSettings(ctx, userID)
+	if err != nil {
+		return NotificationSettingsView{}, err
+	}
+	linked, err := s.hasLink(ctx, userID)
+	if err != nil {
+		return NotificationSettingsView{}, err
+	}
+	return buildSettingsView(settings, linked), nil
+}
+
+// UpdateNotificationSettings upserts settings for the authenticated user only.
+func (s *Service) UpdateNotificationSettings(
+	ctx context.Context,
+	userID uuid.UUID,
+	telegramEnabled bool,
+	minSeverity string,
+) (NotificationSettingsView, error) {
+	if userID == uuid.Nil {
+		return NotificationSettingsView{}, ErrTokenInvalid
+	}
+	minSeverity = strings.TrimSpace(minSeverity)
+	if _, ok := domain.ValidSeverities[minSeverity]; !ok {
+		return NotificationSettingsView{}, ErrInvalidMinSeverity
+	}
+
+	now := s.Now()
+	saved, err := s.Store.UpsertUserNotificationSettings(ctx, domain.UserNotificationSettings{
+		UserID:          userID,
+		TelegramEnabled: telegramEnabled,
+		MinSeverity:     minSeverity,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	})
+	if err != nil {
+		return NotificationSettingsView{}, err
+	}
+	linked, err := s.hasLink(ctx, userID)
+	if err != nil {
+		return NotificationSettingsView{}, err
+	}
+	return buildSettingsView(saved, linked), nil
+}
+
+func (s *Service) loadSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error) {
+	settings, err := s.Store.GetUserNotificationSettings(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.DefaultUserNotificationSettings(userID), nil
+	}
+	return settings, err
+}
+
+func (s *Service) hasLink(ctx context.Context, userID uuid.UUID) (bool, error) {
+	_, err := s.Store.GetTelegramLinkByUserID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func buildSettingsView(settings domain.UserNotificationSettings, linked bool) NotificationSettingsView {
+	view := NotificationSettingsView{
+		TelegramLinked:  linked,
+		TelegramEnabled: settings.TelegramEnabled,
+		MinSeverity:     settings.MinSeverity,
+	}
+	switch {
+	case !linked:
+		view.CanReceive = false
+		view.Reason = "not_linked"
+	case !settings.TelegramEnabled:
+		view.CanReceive = false
+		view.Reason = "disabled"
+	default:
+		view.CanReceive = true
+	}
+	return view
 }
 
 // ConsumeTelegramLinkToken is the internal method for a future /start TOKEN handler.
