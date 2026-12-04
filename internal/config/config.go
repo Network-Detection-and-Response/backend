@@ -29,16 +29,19 @@ type Config struct {
 	WorkerCount           int
 	PersistMaxAttempts    int
 	PersistRetryBaseDelay time.Duration
-	TelegramBotToken      string
-	TelegramChatID        string
-	TelegramAPIBaseURL    string
-	TelegramQueueCapacity int
-	TelegramMaxAttempts   int
-	TelegramRetryBase     time.Duration
-	TelegramHTTPTimeout   time.Duration
-	TelegramBotURL        string
-	TelegramBotUsername   string
-	TelegramLinkTokenTTL  time.Duration
+	TelegramBotToken         string
+	TelegramChatID           string
+	TelegramAPIBaseURL       string
+	TelegramQueueCapacity    int
+	TelegramMaxAttempts      int
+	TelegramRetryBase        time.Duration
+	TelegramHTTPTimeout      time.Duration
+	TelegramBotURL           string
+	TelegramBotUsername      string
+	TelegramLinkTokenTTL     time.Duration
+	TelegramFeatureEnabled   bool // TELEGRAM_ENABLED — master switch for bot polling
+	TelegramPollingTimeout   time.Duration
+	TelegramPollingRetryBase time.Duration
 	LLMAPIKey             string
 	LLMBaseURL            string
 	AttackWindow          time.Duration
@@ -83,16 +86,19 @@ func Load() (Config, error) {
 		WorkerCount:           getInt("WORKER_COUNT", 2),
 		PersistMaxAttempts:    getInt("PERSIST_MAX_ATTEMPTS", 3),
 		PersistRetryBaseDelay: getDuration("PERSIST_RETRY_BASE_DELAY", 100*time.Millisecond),
-		TelegramBotToken:      os.Getenv("TELEGRAM_BOT_TOKEN"),
-		TelegramChatID:        os.Getenv("TELEGRAM_CHAT_ID"),
-		TelegramAPIBaseURL:    strings.TrimRight(strings.TrimSpace(getEnv("TELEGRAM_API_BASE_URL", "https://api.telegram.org")), "/"),
-		TelegramQueueCapacity: getInt("TELEGRAM_QUEUE_CAPACITY", 100),
-		TelegramMaxAttempts:   getInt("TELEGRAM_MAX_ATTEMPTS", 3),
-		TelegramRetryBase:     getDuration("TELEGRAM_RETRY_BASE_DELAY", 500*time.Millisecond),
-		TelegramHTTPTimeout:   getDuration("TELEGRAM_HTTP_TIMEOUT", 10*time.Second),
-		TelegramBotURL:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_URL")),
-		TelegramBotUsername:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
-		TelegramLinkTokenTTL:  getDuration("TELEGRAM_LINK_TOKEN_TTL", 10*time.Minute),
+		TelegramBotToken:         os.Getenv("TELEGRAM_BOT_TOKEN"),
+		TelegramChatID:           os.Getenv("TELEGRAM_CHAT_ID"),
+		TelegramAPIBaseURL:       strings.TrimRight(strings.TrimSpace(getEnv("TELEGRAM_API_BASE_URL", "https://api.telegram.org")), "/"),
+		TelegramQueueCapacity:    getInt("TELEGRAM_QUEUE_CAPACITY", 100),
+		TelegramMaxAttempts:      getInt("TELEGRAM_MAX_ATTEMPTS", 3),
+		TelegramRetryBase:        getDuration("TELEGRAM_RETRY_BASE_DELAY", 500*time.Millisecond),
+		TelegramHTTPTimeout:      getDuration("TELEGRAM_HTTP_TIMEOUT", 10*time.Second),
+		TelegramBotURL:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_URL")),
+		TelegramBotUsername:      strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		TelegramLinkTokenTTL:     getDuration("TELEGRAM_LINK_TOKEN_TTL", 10*time.Minute),
+		TelegramFeatureEnabled:   getBool("TELEGRAM_ENABLED", false),
+		TelegramPollingTimeout:   getDuration("TELEGRAM_POLLING_TIMEOUT", 30*time.Second),
+		TelegramPollingRetryBase: getDuration("TELEGRAM_POLLING_RETRY_BASE", 2*time.Second),
 		LLMAPIKey:             os.Getenv("LLM_API_KEY"),
 		LLMBaseURL:            strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
 		AttackWindow:          getDuration("ATTACK_WINDOW", 15*time.Minute),
@@ -204,6 +210,12 @@ func (c Config) validate() error {
 	if c.TelegramLinkTokenTTL <= 0 {
 		return fmt.Errorf("TELEGRAM_LINK_TOKEN_TTL must be positive")
 	}
+	if c.TelegramPollingTimeout <= 0 {
+		return fmt.Errorf("TELEGRAM_POLLING_TIMEOUT must be positive")
+	}
+	if c.TelegramPollingRetryBase <= 0 {
+		return fmt.Errorf("TELEGRAM_POLLING_RETRY_BASE must be positive")
+	}
 	if c.WSClientBuffer <= 0 {
 		return fmt.Errorf("WS_CLIENT_BUFFER must be positive")
 	}
@@ -263,9 +275,16 @@ func getBool(key string, fallback bool) bool {
 	}
 }
 
-// TelegramEnabled reports whether Telegram notifications are configured.
+// TelegramEnabled reports whether the legacy ops-chat notifier is configured.
+// Unchanged semantics: requires bot token + TELEGRAM_CHAT_ID (ops broadcast).
 func (c Config) TelegramEnabled() bool {
 	return c.TelegramBotToken != "" && c.TelegramChatID != ""
+}
+
+// TelegramBotPollingEnabled reports whether long-polling bot integration should run.
+// Requires explicit TELEGRAM_ENABLED=true and a non-empty bot token (token never logged).
+func (c Config) TelegramBotPollingEnabled() bool {
+	return c.TelegramFeatureEnabled && strings.TrimSpace(c.TelegramBotToken) != ""
 }
 
 // LLMEnabled reports whether an optional LLM API is configured.

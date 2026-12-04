@@ -68,6 +68,33 @@ func (s *Store) DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID
 	return tag.RowsAffected(), nil
 }
 
+// GetTelegramLinkByTelegramUserID returns the link for a Telegram user ID, or pgx.ErrNoRows.
+func (s *Store) GetTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (domain.UserTelegramLink, error) {
+	const q = `
+SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at
+FROM user_telegram_links
+WHERE telegram_user_id = $1`
+	var out domain.UserTelegramLink
+	err := s.pool.QueryRow(ctx, q, telegramUserID).Scan(
+		&out.ID, &out.UserID, &out.TelegramUserID, &out.TelegramChatID,
+		&out.LinkedAt, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.UserTelegramLink{}, pgx.ErrNoRows
+	}
+	return out, err
+}
+
+// DeleteTelegramLinkByTelegramUserID removes only the row for this Telegram user. RowsAffected may be 0.
+func (s *Store) DeleteTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (int64, error) {
+	const q = `DELETE FROM user_telegram_links WHERE telegram_user_id = $1`
+	tag, err := s.pool.Exec(ctx, q, telegramUserID)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // GetTelegramLinkTokenByHashForUpdate locks the token row inside a transaction.
 func getTelegramLinkTokenByHashForUpdate(ctx context.Context, tx pgx.Tx, tokenHash []byte) (domain.TelegramLinkToken, error) {
 	const q = `

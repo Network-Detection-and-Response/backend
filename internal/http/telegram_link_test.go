@@ -79,6 +79,28 @@ func (m *memTelegramStore) DeleteTelegramLinkByUserID(ctx context.Context, userI
 	return 1, nil
 }
 
+func (m *memTelegramStore) GetTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (domain.UserTelegramLink, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	userID, ok := m.byTG[telegramUserID]
+	if !ok {
+		return domain.UserTelegramLink{}, pgx.ErrNoRows
+	}
+	return m.links[userID], nil
+}
+
+func (m *memTelegramStore) DeleteTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	userID, ok := m.byTG[telegramUserID]
+	if !ok {
+		return 0, nil
+	}
+	delete(m.links, userID)
+	delete(m.byTG, telegramUserID)
+	return 1, nil
+}
+
 func (m *memTelegramStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

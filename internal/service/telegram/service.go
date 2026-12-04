@@ -30,6 +30,8 @@ type LinkStore interface {
 	CreateTelegramLinkToken(ctx context.Context, token domain.TelegramLinkToken) (domain.TelegramLinkToken, error)
 	GetTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (domain.UserTelegramLink, error)
 	DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (int64, error)
+	GetTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (domain.UserTelegramLink, error)
+	DeleteTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (int64, error)
 	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
 }
 
@@ -150,6 +152,39 @@ func (s *Service) GetLinkStatus(ctx context.Context, userID uuid.UUID) (LinkStat
 func (s *Service) Unlink(ctx context.Context, userID uuid.UUID) error {
 	_, err := s.Store.DeleteTelegramLinkByUserID(ctx, userID)
 	return err
+}
+
+// GetLinkStatusByTelegramUserID is used by the bot /status command (identity from Update only).
+func (s *Service) GetLinkStatusByTelegramUserID(ctx context.Context, telegramUserID int64) (LinkStatus, error) {
+	if telegramUserID == 0 {
+		return LinkStatus{Linked: false}, nil
+	}
+	link, err := s.Store.GetTelegramLinkByTelegramUserID(ctx, telegramUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LinkStatus{Linked: false}, nil
+	}
+	if err != nil {
+		return LinkStatus{}, err
+	}
+	uid := link.TelegramUserID
+	at := link.LinkedAt
+	return LinkStatus{
+		Linked:         true,
+		TelegramUserID: &uid,
+		LinkedAt:       &at,
+	}, nil
+}
+
+// UnlinkByTelegramUserID removes only the binding for this Telegram user (bot /unlink confirm).
+func (s *Service) UnlinkByTelegramUserID(ctx context.Context, telegramUserID int64) (bool, error) {
+	if telegramUserID == 0 {
+		return false, nil
+	}
+	n, err := s.Store.DeleteTelegramLinkByTelegramUserID(ctx, telegramUserID)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // ConsumeTelegramLinkToken is the internal method for a future /start TOKEN handler.

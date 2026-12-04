@@ -45,6 +45,15 @@ func TestLoadOptionalServicesDoNotBlock(t *testing.T) {
 	if cfg.TelegramBotUsername != "" {
 		t.Fatalf("TelegramBotUsername should be empty by default, got %q", cfg.TelegramBotUsername)
 	}
+	if cfg.TelegramFeatureEnabled {
+		t.Fatal("TELEGRAM_ENABLED must default to false")
+	}
+	if cfg.TelegramBotPollingEnabled() {
+		t.Fatal("bot polling must be off without TELEGRAM_ENABLED and token")
+	}
+	if cfg.TelegramPollingTimeout.String() != "30s" {
+		t.Fatalf("default TELEGRAM_POLLING_TIMEOUT = %s, want 30s", cfg.TelegramPollingTimeout)
+	}
 	if cfg.LLMEnabled() {
 		t.Fatal("LLM should be disabled when unset")
 	}

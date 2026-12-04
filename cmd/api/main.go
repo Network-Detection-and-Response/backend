@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
+	tgbot "github.com/Network-Detection-and-Response/backend/internal/telegram"
 )
 
 func main() {
@@ -41,10 +43,13 @@ func main() {
 		"worker_count", cfg.WorkerCount,
 		"persist_max_attempts", cfg.PersistMaxAttempts,
 		"persist_retry_base_delay", cfg.PersistRetryBaseDelay.String(),
-		"telegram_enabled", cfg.TelegramEnabled(),
+		"telegram_ops_notify_enabled", cfg.TelegramEnabled(),
+		"telegram_feature_enabled", cfg.TelegramFeatureEnabled,
+		"telegram_bot_polling_enabled", cfg.TelegramBotPollingEnabled(),
 		"telegram_bot_url_set", cfg.TelegramBotURL != "",
 		"telegram_bot_username_set", cfg.TelegramBotUsername != "",
 		"telegram_link_token_ttl", cfg.TelegramLinkTokenTTL.String(),
+		"telegram_polling_timeout", cfg.TelegramPollingTimeout.String(),
 		"llm_enabled", cfg.LLMEnabled(),
 		"ml_enabled", cfg.MLConfigured(),
 		"ml_service_url_set", cfg.MLServiceURL != "",
@@ -145,6 +150,31 @@ func main() {
 	flowListSvc := flows.NewService(store)
 	authSvc := authsvc.NewService(store, cfg.SessionTTL)
 	telegramSvc := telegramsvc.NewService(store, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
+
+	var botPoller *tgbot.Poller
+	switch {
+	case cfg.TelegramFeatureEnabled && strings.TrimSpace(cfg.TelegramBotToken) == "":
+		log.Warn("telegram_bot_polling_skipped",
+			"reason", "TELEGRAM_ENABLED=true but TELEGRAM_BOT_TOKEN is empty",
+		)
+	case cfg.TelegramBotPollingEnabled():
+		httpTimeout := cfg.TelegramPollingTimeout + 10*time.Second
+		if httpTimeout < cfg.TelegramHTTPTimeout {
+			httpTimeout = cfg.TelegramHTTPTimeout
+		}
+		botAPI := tgbot.NewAPI(cfg.TelegramAPIBaseURL, cfg.TelegramBotToken, httpTimeout)
+		botHandler := tgbot.NewHandler(telegramSvc, botAPI, log, cfg.TelegramBotUsername)
+		botPoller = tgbot.NewPoller(botAPI, botHandler, log, tgbot.PollerConfig{
+			LongPollWait: cfg.TelegramPollingTimeout,
+			RetryBase:    cfg.TelegramPollingRetryBase,
+		})
+		botPoller.Start(context.Background())
+	default:
+		log.Info("telegram_bot_polling_disabled",
+			"reason", "TELEGRAM_ENABLED=false or unset",
+		)
+	}
+
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Config:          cfg,
 		Log:             log,
@@ -195,5 +225,11 @@ func main() {
 	notifyCtx, notifyCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	notifyQueue.Shutdown(notifyCtx)
 	notifyCancel()
+
+	if botPoller != nil {
+		pollCtx, pollCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		botPoller.Shutdown(pollCtx)
+		pollCancel()
+	}
 	log.Info("shutdown_complete")
 }
