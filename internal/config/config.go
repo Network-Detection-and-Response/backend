@@ -37,6 +37,8 @@ type Config struct {
 	TelegramRetryBase     time.Duration
 	TelegramHTTPTimeout   time.Duration
 	TelegramBotURL        string
+	TelegramBotUsername   string
+	TelegramLinkTokenTTL  time.Duration
 	LLMAPIKey             string
 	LLMBaseURL            string
 	AttackWindow          time.Duration
@@ -89,6 +91,8 @@ func Load() (Config, error) {
 		TelegramRetryBase:     getDuration("TELEGRAM_RETRY_BASE_DELAY", 500*time.Millisecond),
 		TelegramHTTPTimeout:   getDuration("TELEGRAM_HTTP_TIMEOUT", 10*time.Second),
 		TelegramBotURL:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_URL")),
+		TelegramBotUsername:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		TelegramLinkTokenTTL:  getDuration("TELEGRAM_LINK_TOKEN_TTL", 10*time.Minute),
 		LLMAPIKey:             os.Getenv("LLM_API_KEY"),
 		LLMBaseURL:            strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
 		AttackWindow:          getDuration("ATTACK_WINDOW", 15*time.Minute),
@@ -196,6 +200,9 @@ func (c Config) validate() error {
 	}
 	if c.TelegramHTTPTimeout <= 0 {
 		return fmt.Errorf("TELEGRAM_HTTP_TIMEOUT must be positive")
+	}
+	if c.TelegramLinkTokenTTL <= 0 {
+		return fmt.Errorf("TELEGRAM_LINK_TOKEN_TTL must be positive")
 	}
 	if c.WSClientBuffer <= 0 {
 		return fmt.Errorf("WS_CLIENT_BUFFER must be positive")

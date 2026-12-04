@@ -1,0 +1,212 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	appauth "github.com/Network-Detection-and-Response/backend/internal/auth"
+	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	ErrBotUsernameNotConfigured = errors.New("telegram bot username not configured")
+	ErrTokenInvalid             = errors.New("telegram link token invalid")
+	ErrTokenExpired             = errors.New("telegram link token expired")
+	ErrTokenAlreadyUsed         = errors.New("telegram link token already used")
+	ErrTelegramUserTaken        = errors.New("telegram user already linked to another account")
+	ErrUserAlreadyLinked        = errors.New("user already has a telegram link")
+	ErrAlreadyLinked            = errors.New("telegram already linked for this user")
+)
+
+// LinkStore persists link tokens and Telegram bindings.
+type LinkStore interface {
+	InvalidateUnusedTelegramLinkTokens(ctx context.Context, userID uuid.UUID, usedAt time.Time) error
+	CreateTelegramLinkToken(ctx context.Context, token domain.TelegramLinkToken) (domain.TelegramLinkToken, error)
+	GetTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (domain.UserTelegramLink, error)
+	DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (int64, error)
+	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
+}
+
+// TxConsumer runs the consume path inside an open transaction (for injection in tests).
+type TxConsumer func(
+	ctx context.Context,
+	tx pgx.Tx,
+	tokenHash []byte,
+	telegramUserID, telegramChatID int64,
+	now time.Time,
+) (domain.UserTelegramLink, error)
+
+// Service issues one-time link tokens and consumes them for Telegram binding.
+type Service struct {
+	Store         LinkStore
+	BotUsername   string
+	LinkTokenTTL  time.Duration
+	Now           func() time.Time
+	NewToken      func() (raw string, hash []byte, err error)
+	ConsumeInTx   TxConsumer
+}
+
+// NewService builds a Telegram linking service.
+func NewService(store LinkStore, botUsername string, linkTokenTTL time.Duration) *Service {
+	if linkTokenTTL <= 0 {
+		linkTokenTTL = 10 * time.Minute
+	}
+	return &Service{
+		Store:        store,
+		BotUsername:  normalizeBotUsername(botUsername),
+		LinkTokenTTL: linkTokenTTL,
+		Now:          func() time.Time { return time.Now().UTC() },
+		NewToken:     appauth.NewSessionToken,
+		ConsumeInTx:  postgres.ConsumeTelegramLinkTokenTx,
+	}
+}
+
+// LinkTokenResult is returned to the authenticated client once.
+type LinkTokenResult struct {
+	Token     string
+	ExpiresAt time.Time
+	DeepLink  string
+}
+
+// LinkStatus is the binding state for the current user.
+type LinkStatus struct {
+	Linked         bool
+	TelegramUserID *int64
+	LinkedAt       *time.Time
+}
+
+// CreateLinkToken issues a one-time deep-link token for the authenticated user.
+// User ID must come from the session — never from the request body.
+func (s *Service) CreateLinkToken(ctx context.Context, userID uuid.UUID) (LinkTokenResult, error) {
+	if s.BotUsername == "" {
+		return LinkTokenResult{}, ErrBotUsernameNotConfigured
+	}
+	if userID == uuid.Nil {
+		return LinkTokenResult{}, ErrTokenInvalid
+	}
+
+	if _, err := s.Store.GetTelegramLinkByUserID(ctx, userID); err == nil {
+		return LinkTokenResult{}, ErrAlreadyLinked
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return LinkTokenResult{}, err
+	}
+
+	raw, hash, err := s.NewToken()
+	if err != nil {
+		return LinkTokenResult{}, err
+	}
+
+	now := s.Now()
+	if err := s.Store.InvalidateUnusedTelegramLinkTokens(ctx, userID, now); err != nil {
+		return LinkTokenResult{}, err
+	}
+
+	expires := now.Add(s.LinkTokenTTL)
+	_, err = s.Store.CreateTelegramLinkToken(ctx, domain.TelegramLinkToken{
+		ID:        uuid.New(),
+		UserID:    userID,
+		TokenHash: hash,
+		ExpiresAt: expires,
+		CreatedAt: now,
+	})
+	if err != nil {
+		return LinkTokenResult{}, err
+	}
+
+	// Token is already base64.RawURLEncoding (URL-safe); Telegram start payload limit is 64 chars.
+	deepLink := fmt.Sprintf("https://t.me/%s?start=%s", s.BotUsername, raw)
+	return LinkTokenResult{
+		Token:     raw,
+		ExpiresAt: expires,
+		DeepLink:  deepLink,
+	}, nil
+}
+
+// GetLinkStatus returns whether the authenticated user has a Telegram binding.
+func (s *Service) GetLinkStatus(ctx context.Context, userID uuid.UUID) (LinkStatus, error) {
+	link, err := s.Store.GetTelegramLinkByUserID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LinkStatus{Linked: false}, nil
+	}
+	if err != nil {
+		return LinkStatus{}, err
+	}
+	uid := link.TelegramUserID
+	at := link.LinkedAt
+	return LinkStatus{
+		Linked:         true,
+		TelegramUserID: &uid,
+		LinkedAt:       &at,
+	}, nil
+}
+
+// Unlink removes the Telegram binding for the authenticated user only.
+func (s *Service) Unlink(ctx context.Context, userID uuid.UUID) error {
+	_, err := s.Store.DeleteTelegramLinkByUserID(ctx, userID)
+	return err
+}
+
+// ConsumeTelegramLinkToken is the internal method for a future /start TOKEN handler.
+// It is not a public HTTP endpoint for arbitrary users.
+func (s *Service) ConsumeTelegramLinkToken(
+	ctx context.Context,
+	rawToken string,
+	telegramUserID, telegramChatID int64,
+) (domain.UserTelegramLink, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" || telegramUserID == 0 || telegramChatID == 0 {
+		return domain.UserTelegramLink{}, ErrTokenInvalid
+	}
+
+	hash := appauth.HashSessionToken(rawToken)
+	now := s.Now()
+
+	var out domain.UserTelegramLink
+	err := s.Store.WithinTx(ctx, func(tx pgx.Tx) error {
+		link, cerr := s.ConsumeInTx(ctx, tx, hash, telegramUserID, telegramChatID, now)
+		if cerr != nil {
+			return cerr
+		}
+		out = link
+		return nil
+	})
+	if err != nil {
+		return domain.UserTelegramLink{}, mapConsumeError(err)
+	}
+	return out, nil
+}
+
+func mapConsumeError(err error) error {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, postgres.ErrTokenNotFound):
+		return ErrTokenInvalid
+	case errors.Is(err, postgres.ErrTokenExpired):
+		return ErrTokenExpired
+	case errors.Is(err, postgres.ErrTokenAlreadyUsed):
+		return ErrTokenAlreadyUsed
+	case errors.Is(err, postgres.ErrTelegramUserTaken):
+		return ErrTelegramUserTaken
+	case errors.Is(err, postgres.ErrUserAlreadyLinked):
+		return ErrUserAlreadyLinked
+	default:
+		return err
+	}
+}
+
+func normalizeBotUsername(raw string) string {
+	u := strings.TrimSpace(raw)
+	u = strings.TrimPrefix(u, "@")
+	u = strings.TrimPrefix(u, "https://t.me/")
+	u = strings.TrimPrefix(u, "http://t.me/")
+	u = strings.TrimPrefix(u, "t.me/")
+	if i := strings.IndexAny(u, "/?#"); i >= 0 {
+		u = u[:i]
+	}
+	return strings.TrimSpace(u)
+}

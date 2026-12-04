@@ -1,0 +1,382 @@
+package telegram_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	appauth "github.com/Network-Detection-and-Response/backend/internal/auth"
+	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type memLinkStore struct {
+	mu      sync.Mutex
+	tokens  map[string]domain.TelegramLinkToken // key = string(hash)
+	byID    map[uuid.UUID]string
+	links   map[uuid.UUID]domain.UserTelegramLink // by user_id
+	byTG    map[int64]uuid.UUID
+}
+
+func newMemLinkStore() *memLinkStore {
+	return &memLinkStore{
+		tokens: map[string]domain.TelegramLinkToken{},
+		byID:   map[uuid.UUID]string{},
+		links:  map[uuid.UUID]domain.UserTelegramLink{},
+		byTG:   map[int64]uuid.UUID{},
+	}
+}
+
+func (m *memLinkStore) InvalidateUnusedTelegramLinkTokens(ctx context.Context, userID uuid.UUID, usedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, t := range m.tokens {
+		if t.UserID == userID && t.UsedAt == nil {
+			at := usedAt
+			t.UsedAt = &at
+			m.tokens[k] = t
+		}
+	}
+	return nil
+}
+
+func (m *memLinkStore) CreateTelegramLinkToken(ctx context.Context, token domain.TelegramLinkToken) (domain.TelegramLinkToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := string(token.TokenHash)
+	m.tokens[key] = token
+	m.byID[token.ID] = key
+	return token, nil
+}
+
+func (m *memLinkStore) GetTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (domain.UserTelegramLink, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	link, ok := m.links[userID]
+	if !ok {
+		return domain.UserTelegramLink{}, pgx.ErrNoRows
+	}
+	return link, nil
+}
+
+func (m *memLinkStore) DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	link, ok := m.links[userID]
+	if !ok {
+		return 0, nil
+	}
+	delete(m.links, userID)
+	delete(m.byTG, link.TelegramUserID)
+	return 1, nil
+}
+
+func (m *memLinkStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return fn(nil)
+}
+
+func (m *memLinkStore) consume(
+	ctx context.Context,
+	_ pgx.Tx,
+	tokenHash []byte,
+	telegramUserID, telegramChatID int64,
+	now time.Time,
+) (domain.UserTelegramLink, error) {
+	key := string(tokenHash)
+	tok, ok := m.tokens[key]
+	if !ok {
+		return domain.UserTelegramLink{}, pgx.ErrNoRows
+	}
+	if tok.UsedAt != nil {
+		return domain.UserTelegramLink{}, postgres.ErrTokenAlreadyUsed
+	}
+	if !now.Before(tok.ExpiresAt) {
+		return domain.UserTelegramLink{}, postgres.ErrTokenExpired
+	}
+
+	if existing, ok := m.links[tok.UserID]; ok {
+		if existing.TelegramUserID != telegramUserID {
+			return domain.UserTelegramLink{}, postgres.ErrUserAlreadyLinked
+		}
+		existing.TelegramChatID = telegramChatID
+		existing.UpdatedAt = now
+		m.links[tok.UserID] = existing
+		at := now
+		tok.UsedAt = &at
+		m.tokens[key] = tok
+		return existing, nil
+	}
+
+	if owner, ok := m.byTG[telegramUserID]; ok && owner != tok.UserID {
+		return domain.UserTelegramLink{}, postgres.ErrTelegramUserTaken
+	}
+
+	link := domain.UserTelegramLink{
+		ID:             uuid.New(),
+		UserID:         tok.UserID,
+		TelegramUserID: telegramUserID,
+		TelegramChatID: telegramChatID,
+		LinkedAt:       now,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	m.links[tok.UserID] = link
+	m.byTG[telegramUserID] = tok.UserID
+	at := now
+	tok.UsedAt = &at
+	m.tokens[key] = tok
+	return link, nil
+}
+
+func newTestService(t *testing.T, store *memLinkStore) *telegramsvc.Service {
+	t.Helper()
+	svc := telegramsvc.NewService(store, "ndr_test_bot", 10*time.Minute)
+	svc.Now = func() time.Time { return time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC) }
+	svc.ConsumeInTx = store.consume
+	return svc
+}
+
+func TestCreateLinkTokenRequiresBotUsername(t *testing.T) {
+	store := newMemLinkStore()
+	svc := telegramsvc.NewService(store, "", 10*time.Minute)
+	_, err := svc.CreateLinkToken(context.Background(), uuid.New())
+	if !errors.Is(err, telegramsvc.ErrBotUsernameNotConfigured) {
+		t.Fatalf("expected ErrBotUsernameNotConfigured, got %v", err)
+	}
+}
+
+func TestCreateLinkTokenStoresHashOnly(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+
+	raw := "raw-token-value-for-test-aaaaaaaa"
+	hash := appauth.HashSessionToken(raw)
+	svc.NewToken = func() (string, []byte, error) { return raw, hash, nil }
+
+	result, err := svc.CreateLinkToken(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("CreateLinkToken: %v", err)
+	}
+	if result.Token != raw {
+		t.Fatalf("token mismatch")
+	}
+	if result.DeepLink != "https://t.me/ndr_test_bot?start="+raw {
+		t.Fatalf("deep_link=%q", result.DeepLink)
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.tokens) != 1 {
+		t.Fatalf("expected 1 token row, got %d", len(store.tokens))
+	}
+	for k, tok := range store.tokens {
+		if k == raw || string(tok.TokenHash) == raw {
+			t.Fatalf("raw token must not be stored")
+		}
+		if string(tok.TokenHash) != string(hash) {
+			t.Fatalf("stored hash mismatch")
+		}
+	}
+}
+
+func TestCreateLinkTokenInvalidatesPrevious(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+
+	firstRaw := "first-token-bbbbbbbbbbbbbbbbbbbbbbbbbb"
+	secondRaw := "second-token-cccccccccccccccccccccc"
+	n := 0
+	svc.NewToken = func() (string, []byte, error) {
+		n++
+		if n == 1 {
+			return firstRaw, appauth.HashSessionToken(firstRaw), nil
+		}
+		return secondRaw, appauth.HashSessionToken(secondRaw), nil
+	}
+
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := svc.ConsumeTelegramLinkToken(context.Background(), firstRaw, 111, 222)
+	if !errors.Is(err, telegramsvc.ErrTokenAlreadyUsed) {
+		t.Fatalf("expected previous token invalid, got %v", err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), secondRaw, 111, 222); err != nil {
+		t.Fatalf("second token should work: %v", err)
+	}
+}
+
+func TestConsumeExpiredAndInvalidAndReuse(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+	raw := "expire-token-dddddddddddddddddddddddd"
+	svc.NewToken = func() (string, []byte, error) {
+		return raw, appauth.HashSessionToken(raw), nil
+	}
+
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.Now = func() time.Time { return time.Date(2026, 12, 4, 12, 20, 0, 0, time.UTC) }
+	_, err := svc.ConsumeTelegramLinkToken(context.Background(), raw, 1, 2)
+	if !errors.Is(err, telegramsvc.ErrTokenExpired) {
+		t.Fatalf("expected expired, got %v", err)
+	}
+
+	_, err = svc.ConsumeTelegramLinkToken(context.Background(), "no-such-token", 1, 2)
+	if !errors.Is(err, telegramsvc.ErrTokenInvalid) {
+		t.Fatalf("expected invalid, got %v", err)
+	}
+
+	// Fresh token then reuse
+	svc.Now = func() time.Time { return time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC) }
+	reuse := "reuse-token-eeeeeeeeeeeeeeeeeeeeeeee"
+	svc.NewToken = func() (string, []byte, error) {
+		return reuse, appauth.HashSessionToken(reuse), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), reuse, 10, 20); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ConsumeTelegramLinkToken(context.Background(), reuse, 10, 20)
+	if !errors.Is(err, telegramsvc.ErrTokenAlreadyUsed) {
+		t.Fatalf("expected already used, got %v", err)
+	}
+}
+
+func TestConsumeTelegramUserTakenAndUserAlreadyLinked(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userA := uuid.New()
+	userB := uuid.New()
+
+	rawA := "token-user-a-ffffffffffffffffffffffff"
+	svc.NewToken = func() (string, []byte, error) {
+		return rawA, appauth.HashSessionToken(rawA), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), rawA, 999, 1000); err != nil {
+		t.Fatal(err)
+	}
+
+	rawB := "token-user-b-gggggggggggggggggggggggg"
+	svc.NewToken = func() (string, []byte, error) {
+		return rawB, appauth.HashSessionToken(rawB), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userB); err != nil {
+		t.Fatal(err)
+	}
+	_, err := svc.ConsumeTelegramLinkToken(context.Background(), rawB, 999, 1001)
+	if !errors.Is(err, telegramsvc.ErrTelegramUserTaken) {
+		t.Fatalf("expected telegram taken, got %v", err)
+	}
+
+	// User A already linked — cannot create another token path that overwrites with different TG.
+	// Unlink then re-link different ID via force-insert existing link conflict:
+	rawA2 := "token-user-a2-hhhhhhhhhhhhhhhhhhhhhhhh"
+	svc.NewToken = func() (string, []byte, error) {
+		return rawA2, appauth.HashSessionToken(rawA2), nil
+	}
+	_, err = svc.CreateLinkToken(context.Background(), userA)
+	if !errors.Is(err, telegramsvc.ErrAlreadyLinked) {
+		t.Fatalf("expected already linked on create, got %v", err)
+	}
+
+	// Simulate token created while link exists (race): force token + consume different TG
+	if _, err := store.CreateTelegramLinkToken(context.Background(), domain.TelegramLinkToken{
+		ID: uuid.New(), UserID: userA, TokenHash: appauth.HashSessionToken(rawA2),
+		ExpiresAt: svc.Now().Add(10 * time.Minute), CreatedAt: svc.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ConsumeTelegramLinkToken(context.Background(), rawA2, 12345, 12346)
+	if !errors.Is(err, telegramsvc.ErrUserAlreadyLinked) {
+		t.Fatalf("expected user already linked, got %v", err)
+	}
+}
+
+func TestConcurrentConsumeSingleLink(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+	raw := "concurrent-token-iiiiiiiiiiiiiiiiiiiiii"
+	svc.NewToken = func() (string, []byte, error) {
+		return raw, appauth.HashSessionToken(raw), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+
+	var success atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(chat int64) {
+			defer wg.Done()
+			_, err := svc.ConsumeTelegramLinkToken(context.Background(), raw, 555, chat)
+			if err == nil {
+				success.Add(1)
+			}
+		}(int64(2000 + i))
+	}
+	wg.Wait()
+	if success.Load() != 1 {
+		t.Fatalf("expected exactly 1 successful consume, got %d", success.Load())
+	}
+	status, err := svc.GetLinkStatus(context.Background(), userID)
+	if err != nil || !status.Linked {
+		t.Fatalf("expected linked status, err=%v linked=%v", err, status.Linked)
+	}
+}
+
+func TestUnlinkAndStatus(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+	other := uuid.New()
+
+	raw := "unlink-token-jjjjjjjjjjjjjjjjjjjjjjjj"
+	svc.NewToken = func() (string, []byte, error) {
+		return raw, appauth.HashSessionToken(raw), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), raw, 42, 43); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := svc.GetLinkStatus(context.Background(), other)
+	if err != nil || st.Linked {
+		t.Fatalf("other user must not see link: err=%v linked=%v", err, st.Linked)
+	}
+
+	if err := svc.Unlink(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	st, err = svc.GetLinkStatus(context.Background(), userID)
+	if err != nil || st.Linked {
+		t.Fatalf("expected unlinked, err=%v linked=%v", err, st.Linked)
+	}
+	// Other users unaffected (none existed).
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
+	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 )
 
@@ -42,6 +43,8 @@ func main() {
 		"persist_retry_base_delay", cfg.PersistRetryBaseDelay.String(),
 		"telegram_enabled", cfg.TelegramEnabled(),
 		"telegram_bot_url_set", cfg.TelegramBotURL != "",
+		"telegram_bot_username_set", cfg.TelegramBotUsername != "",
+		"telegram_link_token_ttl", cfg.TelegramLinkTokenTTL.String(),
 		"llm_enabled", cfg.LLMEnabled(),
 		"ml_enabled", cfg.MLConfigured(),
 		"ml_service_url_set", cfg.MLServiceURL != "",
@@ -141,6 +144,7 @@ func main() {
 	statsSvc := stats.NewService(store)
 	flowListSvc := flows.NewService(store)
 	authSvc := authsvc.NewService(store, cfg.SessionTTL)
+	telegramSvc := telegramsvc.NewService(store, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Config:          cfg,
 		Log:             log,
@@ -151,6 +155,7 @@ func main() {
 		TopologyService: topologySvc,
 		StatsService:    statsSvc,
 		AuthService:     authSvc,
+		TelegramService: telegramSvc,
 		Realtime:        hub,
 	})
 

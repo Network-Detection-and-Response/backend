@@ -39,6 +39,12 @@ func TestLoadOptionalServicesDoNotBlock(t *testing.T) {
 	if cfg.TelegramEnabled() {
 		t.Fatal("Telegram should be disabled when unset")
 	}
+	if cfg.TelegramLinkTokenTTL.String() != "10m0s" {
+		t.Fatalf("default TELEGRAM_LINK_TOKEN_TTL = %s, want 10m0s", cfg.TelegramLinkTokenTTL)
+	}
+	if cfg.TelegramBotUsername != "" {
+		t.Fatalf("TelegramBotUsername should be empty by default, got %q", cfg.TelegramBotUsername)
+	}
 	if cfg.LLMEnabled() {
 		t.Fatal("LLM should be disabled when unset")
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
+	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -33,8 +34,13 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	cfg := testAuthConfig()
 	cfg.SensorAPIKey = "test-sensor-key"
+	cfg.TelegramBotUsername = "ndr_baseline_bot"
+	cfg.TelegramLinkTokenTTL = 10 * time.Minute
 	authSvc := newTestAuthService(t)
 	token := registerSession(t, authSvc)
+	tgStore := newMemTelegramStore()
+	tgSvc := telegramsvc.NewService(tgStore, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
+	tgSvc.ConsumeInTx = tgStore.consume
 
 	id := uuid.New()
 	incStore := &incidentMem{items: map[uuid.UUID]domain.Incident{
@@ -64,6 +70,7 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 		TopologyService: topology.NewService(&topoStore{}, cfg.AttackWindow),
 		StatsService:    stats.NewService(&statsStore{}),
 		AuthService:     authSvc,
+		TelegramService: tgSvc,
 		Realtime:        hub,
 	})
 	return r, token
@@ -79,6 +86,7 @@ func TestSecurityBaselineProtectedEndpointsRequireSession(t *testing.T) {
 		"/api/v1/stats/overview?period=24h",
 		"/api/v1/stats/timeseries?period=1h",
 		"/api/v1/flows",
+		"/api/v1/telegram/link",
 	}
 	for _, path := range paths {
 		req := httptest.NewRequest(http.MethodGet, path, nil)

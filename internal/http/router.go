@@ -13,22 +13,24 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
+	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	"github.com/gin-gonic/gin"
 )
 
 // Dependencies wired into the HTTP layer.
 type Dependencies struct {
-	Config          config.Config
-	Log             *slog.Logger
-	DB              handlers.DBPinger
-	FlowEnqueuer    handlers.FlowEnqueuer
-	FlowListService *flows.Service
-	IncidentService *incidents.Service
-	TopologyService *topology.Service
-	StatsService    *stats.Service
-	AuthService     *authsvc.Service
-	Realtime        *realtime.Hub
+	Config           config.Config
+	Log              *slog.Logger
+	DB               handlers.DBPinger
+	FlowEnqueuer     handlers.FlowEnqueuer
+	FlowListService  *flows.Service
+	IncidentService  *incidents.Service
+	TopologyService  *topology.Service
+	StatsService     *stats.Service
+	AuthService      *authsvc.Service
+	TelegramService  *telegramsvc.Service
+	Realtime         *realtime.Hub
 }
 
 // NewRouter builds the Gin engine with health, auth, flows, incidents, topology, stats and WebSocket.
@@ -136,6 +138,12 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			st := &handlers.Stats{Service: deps.StatsService}
 			secured.GET("/stats/overview", st.Overview)
 			secured.GET("/stats/timeseries", st.Timeseries)
+		}
+		if deps.TelegramService != nil {
+			tg := &handlers.Telegram{Service: deps.TelegramService}
+			secured.POST("/telegram/link-token", csrf, tg.CreateLinkToken)
+			secured.GET("/telegram/link", tg.GetLink)
+			secured.DELETE("/telegram/link", csrf, tg.DeleteLink)
 		}
 	}
 

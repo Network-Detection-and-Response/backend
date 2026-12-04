@@ -193,7 +193,9 @@ curl -s "http://localhost:8080/api/v1/stats/timeseries?period=1h"
 
 ### Telegram
 
-Включается только при обоих `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID`. Отправляются только новые инциденты severity `HIGH`/`CRITICAL` (не `FALSE_POSITIVE`). Очередь in-memory: **не переживает перезапуск**, доставка не гарантирована; при переполнении сообщение дропается (счётчик/лог), pipeline не блокируется. Токены в логи не пишутся. Тесты используют mock HTTP, не реальный чат.
+**Привязка аккаунта (Этап 1):** `POST /api/v1/telegram/link-token`, `GET|DELETE /api/v1/telegram/link` (session + CSRF на мутациях). Deep link строится из `TELEGRAM_BOT_USERNAME`. В БД хранится только SHA-256 hash одноразового токена (`telegram_link_tokens`). Потребление токена — внутренний метод `ConsumeTelegramLinkToken` (для будущего `/start`); polling бота пока не включён.
+
+**Legacy notifier:** включается только при обоих `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID`. Отправляются только новые инциденты severity `HIGH`/`CRITICAL` (не `FALSE_POSITIVE`). Очередь in-memory: **не переживает перезапуск**, доставка не гарантирована; при переполнении сообщение дропается (счётчик/лог), pipeline не блокируется. Токены в логи не пишутся. Тесты используют mock HTTP, не реальный чат.
 
 Обязательные переменные в `.env`: `DATABASE_URL`, `SENSOR_API_KEY`.  
 Опционально: `ML_SERVICE_URL`, `ATTACK_THRESHOLD` (`0.60`), `DDOS_CRITICAL_THRESHOLD` (`0.85`), `WS_*`, Telegram/LLM.  

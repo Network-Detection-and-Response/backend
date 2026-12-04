@@ -38,6 +38,7 @@ const (
 	CodeNotFound        = "NOT_FOUND"
 	CodeConflict        = "CONFLICT"
 	CodeRateLimited     = "RATE_LIMITED"
+	CodeConfiguration   = "CONFIGURATION_ERROR"
 	CodeInternal        = "INTERNAL_ERROR"
 )
 
