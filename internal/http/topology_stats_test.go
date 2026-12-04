@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Network-Detection-and-Response/backend/internal/config"
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	httpapi "github.com/Network-Detection-and-Response/backend/internal/http"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	"github.com/google/uuid"
@@ -41,20 +41,18 @@ func (s *statsStore) LoadMinuteBuckets(ctx context.Context, since, until time.Ti
 	return s.buckets, nil
 }
 
-func topologyStatsRouter(topo *topoStore, st *statsStore) http.Handler {
-	cfg := config.Config{
-		SensorAPIKey:     "k",
-		MaxBodyBytes:     1 << 20,
-		MaxFlowsPerBatch: 100,
-		AttackWindow:     15 * time.Minute,
-	}
+func topologyStatsRouter(t *testing.T, topo *topoStore, st *statsStore) (http.Handler, *authsvc.Service) {
+	t.Helper()
+	cfg := testAuthConfig()
+	authSvc := newTestAuthService(t)
 	return httpapi.NewRouter(httpapi.Dependencies{
 		Config:          cfg,
 		DB:              dbOK{},
 		FlowEnqueuer:    &memQueue{},
 		TopologyService: topology.NewService(topo, cfg.AttackWindow),
 		StatsService:    stats.NewService(st),
-	})
+		AuthService:     authSvc,
+	}), authSvc
 }
 
 func TestTopologyEndpointShape(t *testing.T) {
@@ -62,7 +60,7 @@ func TestTopologyEndpointShape(t *testing.T) {
 	srcID := domain.MakeNodeID(&mac, netip.MustParseAddr("192.168.1.50"))
 	dstID := domain.MakeNodeID(nil, netip.MustParseAddr("10.0.0.5"))
 	edgeID := uuid.New()
-	r := topologyStatsRouter(&topoStore{
+	r, authSvc := topologyStatsRouter(t, &topoStore{
 		nodes: []domain.Node{
 			{ID: srcID, MACAddress: &mac, IPAddress: netip.MustParseAddr("192.168.1.50"), DeviceType: "unknown", LastSeen: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC)},
 			{ID: dstID, IPAddress: netip.MustParseAddr("10.0.0.5"), DeviceType: "unknown", LastSeen: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC)},
@@ -76,8 +74,9 @@ func TestTopologyEndpointShape(t *testing.T) {
 			DstIP: netip.MustParseAddr("10.0.0.5"),
 		}},
 	}, &statsStore{})
+	token := registerSession(t, authSvc)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/topology", nil)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/topology", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -106,7 +105,7 @@ func TestTopologyEndpointShape(t *testing.T) {
 }
 
 func TestStatsOverviewEndpoint(t *testing.T) {
-	r := topologyStatsRouter(&topoStore{}, &statsStore{out: postgres.OverviewStats{
+	r, authSvc := topologyStatsRouter(t, &topoStore{}, &statsStore{out: postgres.OverviewStats{
 		FlowsTotal: 2, BytesTotal: 100, PacketsTotal: 10, IncidentsTotal: 1,
 		IncidentsBySeverity: map[string]int64{
 			"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 1,
@@ -119,7 +118,8 @@ func TestStatsOverviewEndpoint(t *testing.T) {
 			FlowsLast5m: 2, Activity: "stale",
 		}},
 	}})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/overview?period=24h", nil)
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/stats/overview?period=24h", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -158,8 +158,9 @@ func TestStatsOverviewEndpoint(t *testing.T) {
 }
 
 func TestStatsOverviewRejectsBadPeriod(t *testing.T) {
-	r := topologyStatsRouter(&topoStore{}, &statsStore{})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/overview?period=nope", nil)
+	r, authSvc := topologyStatsRouter(t, &topoStore{}, &statsStore{})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/stats/overview?period=nope", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -168,8 +169,9 @@ func TestStatsOverviewRejectsBadPeriod(t *testing.T) {
 }
 
 func TestStatsTimeseriesEndpoint(t *testing.T) {
-	r := topologyStatsRouter(&topoStore{}, &statsStore{})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/timeseries?period=1h", nil)
+	r, authSvc := topologyStatsRouter(t, &topoStore{}, &statsStore{})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/stats/timeseries?period=1h", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -196,8 +198,9 @@ func TestStatsTimeseriesEndpoint(t *testing.T) {
 }
 
 func TestStatsTimeseriesRejectsBadPeriod(t *testing.T) {
-	r := topologyStatsRouter(&topoStore{}, &statsStore{})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/timeseries?period=24h", nil)
+	r, authSvc := topologyStatsRouter(t, &topoStore{}, &statsStore{})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/stats/timeseries?period=24h", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {

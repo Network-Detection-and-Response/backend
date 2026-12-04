@@ -2,12 +2,12 @@ package httpapi_test
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Network-Detection-and-Response/backend/internal/config"
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	httpapi "github.com/Network-Detection-and-Response/backend/internal/http"
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
@@ -15,9 +15,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestWebSocketStreamEnvelopeAndDisconnect(t *testing.T) {
+func TestWebSocketStreamRequiresSession(t *testing.T) {
 	hub := realtime.NewHub(realtime.Config{
-		AllowedOrigins: []string{"http://localhost:5173"},
+		AllowedOrigins: []string{testOrigin},
 		ClientBuffer:   8,
 		WriteWait:      2 * time.Second,
 		PongWait:       3 * time.Second,
@@ -25,23 +25,58 @@ func TestWebSocketStreamEnvelopeAndDisconnect(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
+	cfg := testAuthConfig()
+	authSvc := newTestAuthService(t)
 	router := httpapi.NewRouter(httpapi.Dependencies{
-		Config: config.Config{
-			SensorAPIKey:       "test-sensor-key",
-			MaxBodyBytes:       1 << 20,
-			MaxFlowsPerBatch:   500,
-			CORSAllowedOrigins: []string{"http://localhost:5173"},
-		},
+		Config:       cfg,
 		FlowEnqueuer: &memQueue{},
 		DB:           dbOK{},
 		Realtime:     hub,
+		AuthService:  authSvc,
 	})
 
 	srv := httptest.NewServer(router)
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/stream"
-	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err == nil {
+		t.Fatal("expected dial failure without session")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("want 401, got resp=%v err=%v", resp, err)
+	}
+}
+
+func TestWebSocketStreamEnvelopeAndDisconnect(t *testing.T) {
+	hub := realtime.NewHub(realtime.Config{
+		AllowedOrigins: []string{testOrigin},
+		ClientBuffer:   8,
+		WriteWait:      2 * time.Second,
+		PongWait:       3 * time.Second,
+		PingPeriod:     time.Second,
+	}, nil)
+	defer hub.Shutdown()
+
+	cfg := testAuthConfig()
+	authSvc := newTestAuthService(t)
+	token := registerSession(t, authSvc)
+	router := httpapi.NewRouter(httpapi.Dependencies{
+		Config:       cfg,
+		FlowEnqueuer: &memQueue{},
+		DB:           dbOK{},
+		Realtime:     hub,
+		AuthService:  authSvc,
+	})
+
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/stream"
+	header := http.Header{}
+	header.Set("Cookie", testCookieName+"="+token)
+	header.Set("Origin", testOrigin)
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		t.Fatalf("dial: %v status=%v", err, resp)
 	}

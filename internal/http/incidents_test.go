@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Network-Detection-and-Response/backend/internal/config"
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	httpapi "github.com/Network-Detection-and-Response/backend/internal/http"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -55,23 +55,23 @@ func (m *incidentMem) UpdateIncidentStatus(ctx context.Context, id uuid.UUID, st
 	return inc, nil
 }
 
-func incidentsRouter(store *incidentMem) http.Handler {
-	cfg := config.Config{
-		SensorAPIKey:     "k",
-		MaxBodyBytes:     1 << 20,
-		MaxFlowsPerBatch: 100,
-	}
+func incidentsRouter(t *testing.T, store *incidentMem) (http.Handler, *authsvc.Service) {
+	t.Helper()
+	cfg := testAuthConfig()
+	authSvc := newTestAuthService(t)
 	return httpapi.NewRouter(httpapi.Dependencies{
 		Config:          cfg,
 		DB:              dbOK{},
 		FlowEnqueuer:    &memQueue{},
 		IncidentService: incidents.NewService(store),
-	})
+		AuthService:     authSvc,
+	}), authSvc
 }
 
 func TestIncidentsListPaginationValidation(t *testing.T) {
-	r := incidentsRouter(&incidentMem{items: map[uuid.UUID]domain.Incident{}})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents?page=0", nil)
+	r, authSvc := incidentsRouter(t, &incidentMem{items: map[uuid.UUID]domain.Incident{}})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents?page=0", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -89,9 +89,10 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 			MLConfidence: 0.9, AgentVerdict: "ddos", RecommendedAction: "check",
 		},
 	}}
-	r := incidentsRouter(store)
+	r, authSvc := incidentsRouter(t, store)
+	token := registerSession(t, authSvc)
 
-	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/incidents?severity=CRITICAL&status=OPEN", nil)
+	listReq := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents?severity=CRITICAL&status=OPEN", nil), token)
 	listW := httptest.NewRecorder()
 	r.ServeHTTP(listW, listReq)
 	if listW.Code != http.StatusOK {
@@ -106,7 +107,7 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 		t.Fatalf("total=%v", data["total"])
 	}
 
-	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+id.String(), nil)
+	getReq := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+id.String(), nil), token)
 	getW := httptest.NewRecorder()
 	r.ServeHTTP(getW, getReq)
 	if getW.Code != http.StatusOK {
@@ -114,7 +115,9 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 	}
 
 	patchBody := bytes.NewBufferString(`{"status":"ACKNOWLEDGED"}`)
-	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/incidents/"+id.String(), patchBody)
+	patchReq := withCSRFOrigin(withSessionCookie(
+		httptest.NewRequest(http.MethodPatch, "/api/v1/incidents/"+id.String(), patchBody), token,
+	))
 	patchReq.Header.Set("Content-Type", "application/json")
 	patchW := httptest.NewRecorder()
 	r.ServeHTTP(patchW, patchReq)
@@ -123,7 +126,9 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 	}
 
 	bad := bytes.NewBufferString(`{"status":"OPEN"}`)
-	badReq := httptest.NewRequest(http.MethodPatch, "/api/v1/incidents/"+id.String(), bad)
+	badReq := withCSRFOrigin(withSessionCookie(
+		httptest.NewRequest(http.MethodPatch, "/api/v1/incidents/"+id.String(), bad), token,
+	))
 	badReq.Header.Set("Content-Type", "application/json")
 	badW := httptest.NewRecorder()
 	r.ServeHTTP(badW, badReq)
@@ -131,7 +136,7 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 		t.Fatalf("invalid transition status=%d", badW.Code)
 	}
 
-	missing := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+uuid.New().String(), nil)
+	missing := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+uuid.New().String(), nil), token)
 	missW := httptest.NewRecorder()
 	r.ServeHTTP(missW, missing)
 	if missW.Code != http.StatusNotFound {
@@ -140,8 +145,9 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 }
 
 func TestIncidentsRejectsInvalidFilter(t *testing.T) {
-	r := incidentsRouter(&incidentMem{items: map[uuid.UUID]domain.Incident{}})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents?severity=NOPE", nil)
+	r, authSvc := incidentsRouter(t, &incidentMem{items: map[uuid.UUID]domain.Incident{}})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents?severity=NOPE", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -161,9 +167,10 @@ func TestIncidentsExportCSV(t *testing.T) {
 			MLConfidence: 0.91, AgentVerdict: "DDoS подтверждён", RecommendedAction: "Изолировать узел",
 		},
 	}}
-	r := incidentsRouter(store)
+	r, authSvc := incidentsRouter(t, store)
+	token := registerSession(t, authSvc)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=CRITICAL&status=OPEN", nil)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=CRITICAL&status=OPEN", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -197,8 +204,9 @@ func TestIncidentsExportCSV(t *testing.T) {
 }
 
 func TestIncidentsExportCSVValidation(t *testing.T) {
-	r := incidentsRouter(&incidentMem{items: map[uuid.UUID]domain.Incident{}})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=NOPE", nil)
+	r, authSvc := incidentsRouter(t, &incidentMem{items: map[uuid.UUID]domain.Incident{}})
+	token := registerSession(t, authSvc)
+	req := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=NOPE", nil), token)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {

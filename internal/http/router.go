@@ -7,6 +7,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/config"
 	"github.com/Network-Detection-and-Response/backend/internal/http/handlers"
 	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
+	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
@@ -44,9 +45,25 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	r.GET("/healthz", health.Healthz)
 	r.GET("/readyz", health.Readyz)
 
+	cookieName := authCookieName(deps.Config)
+	csrf := middleware.ProtectStateChange(deps.Config.CORSAllowedOrigins)
+
+	var requireSession gin.HandlerFunc
+	if deps.AuthService != nil {
+		authSvc := deps.AuthService
+		requireSession = middleware.RequireSession(cookieName, func(c *gin.Context, rawToken string) (authsvc.SessionUser, error) {
+			return authSvc.ResolveSession(c.Request.Context(), rawToken)
+		})
+	}
+
+	// WebSocket: session required before upgrade (no URL-token bypass).
 	if deps.Realtime != nil {
 		ws := &handlers.Stream{Hub: deps.Realtime}
-		r.GET("/ws/stream", ws.Serve)
+		if requireSession != nil {
+			r.GET("/ws/stream", requireSession, ws.Serve)
+		} else {
+			r.GET("/ws/stream", rejectUnauthenticated, ws.Serve)
+		}
 	}
 
 	flowHandlers := &handlers.Flows{
@@ -56,32 +73,13 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	}
 	v1 := r.Group("/api/v1")
 	{
+		// Sensor ingest: API key only — never require a user session cookie.
 		v1.POST("/flows", middleware.SensorAPIKey(deps.Config.SensorAPIKey), flowHandlers.AcceptBatch)
-		if deps.FlowListService != nil {
-			v1.GET("/flows", flowHandlers.List)
-		}
-		if deps.IncidentService != nil {
-			inc := &handlers.Incidents{Service: deps.IncidentService}
-			v1.GET("/incidents", inc.List)
-			// /export must be registered before /:id so "export" is not parsed as a UUID.
-			v1.GET("/incidents/export", inc.ExportCSV)
-			v1.GET("/incidents/:id", inc.Get)
-			v1.PATCH("/incidents/:id", inc.Patch)
-		}
-		if deps.TopologyService != nil {
-			topo := &handlers.Topology{Service: deps.TopologyService}
-			v1.GET("/topology", topo.Get)
-		}
-		if deps.StatsService != nil {
-			st := &handlers.Stats{Service: deps.StatsService}
-			v1.GET("/stats/overview", st.Overview)
-			v1.GET("/stats/timeseries", st.Timeseries)
-		}
 
 		if deps.AuthService != nil {
 			authHandlers := &handlers.Auth{
 				Service:      deps.AuthService,
-				CookieName:   deps.Config.AuthCookieName,
+				CookieName:   cookieName,
 				CookieSecure: deps.Config.AuthCookieSecure,
 				SameSite:     http.SameSiteLaxMode,
 			}
@@ -93,7 +91,6 @@ func NewRouter(deps Dependencies) *gin.Engine {
 				deps.Config.AuthRateLimitLogin,
 				deps.Config.AuthRateLimitWindow,
 			)
-			csrf := middleware.ProtectStateChange(deps.Config.CORSAllowedOrigins)
 
 			authGroup := v1.Group("/auth")
 			{
@@ -111,9 +108,52 @@ func NewRouter(deps Dependencies) *gin.Engine {
 				authGroup.GET("/me", authHandlers.Me)
 			}
 		}
+
+		// Dashboard / operator APIs: cookie session required.
+		secured := v1.Group("")
+		if requireSession != nil {
+			secured.Use(requireSession)
+		} else {
+			secured.Use(rejectUnauthenticated)
+		}
+
+		if deps.FlowListService != nil {
+			secured.GET("/flows", flowHandlers.List)
+		}
+		if deps.IncidentService != nil {
+			inc := &handlers.Incidents{Service: deps.IncidentService}
+			secured.GET("/incidents", inc.List)
+			// /export must be registered before /:id so "export" is not parsed as a UUID.
+			secured.GET("/incidents/export", inc.ExportCSV)
+			secured.GET("/incidents/:id", inc.Get)
+			secured.PATCH("/incidents/:id", csrf, inc.Patch)
+		}
+		if deps.TopologyService != nil {
+			topo := &handlers.Topology{Service: deps.TopologyService}
+			secured.GET("/topology", topo.Get)
+		}
+		if deps.StatsService != nil {
+			st := &handlers.Stats{Service: deps.StatsService}
+			secured.GET("/stats/overview", st.Overview)
+			secured.GET("/stats/timeseries", st.Timeseries)
+		}
 	}
 
 	return r
+}
+
+func authCookieName(cfg config.Config) string {
+	if name := cfg.AuthCookieName; name != "" {
+		return name
+	}
+	if cfg.AuthCookieSecure {
+		return "__Host-ndr_session"
+	}
+	return "ndr_session"
+}
+
+func rejectUnauthenticated(c *gin.Context) {
+	response.WriteUnauthorized(c, "Требуется авторизация")
 }
 
 func requestLogger(log *slog.Logger) gin.HandlerFunc {

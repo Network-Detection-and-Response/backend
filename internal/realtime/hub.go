@@ -43,8 +43,9 @@ func (c Config) normalized() Config {
 // Hub fans out events to connected dashboard clients without blocking publishers.
 //
 // Auth note: Origin checks only restrict browser Origins (same list as CORS).
-// They are not user authentication. Like other dashboard REST endpoints on the
-// educational stand, /ws/stream does not require a session/token.
+// User authentication is enforced by HTTP middleware on GET /ws/stream before
+// ServeWS is called (cookie session). This hub does not re-validate sessions
+// after the connection is upgraded.
 type Hub struct {
 	cfg      Config
 	log      *slog.Logger
