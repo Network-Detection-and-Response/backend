@@ -1,0 +1,106 @@
+package handlers
+
+import (
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/http/response"
+	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
+	"github.com/gin-gonic/gin"
+)
+
+// utf8BOM helps Excel on Windows detect UTF-8 (Cyrillic headers/values).
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+var incidentCSVHeader = []string{
+	"incident_id",
+	"created_at",
+	"flow_id",
+	"src_ip",
+	"src_mac",
+	"dst_ip",
+	"dst_mac",
+	"attack_class",
+	"severity",
+	"status",
+	"ml_confidence",
+	"agent_verdict",
+	"recommended_action",
+}
+
+// ExportCSV handles GET /api/v1/incidents/export.
+// Query: severity, status, since, until (same semantics as list). Returns text/csv.
+func (h *Incidents) ExportCSV(c *gin.Context) {
+	result, err := h.Service.Export(c.Request.Context(), incidents.ListQuery{
+		Severity: c.Query("severity"),
+		Status:   c.Query("status"),
+		Since:    c.Query("since"),
+		Until:    c.Query("until"),
+	})
+	if err != nil {
+		if errors.Is(err, incidents.ErrValidation) {
+			response.WriteError(c, http.StatusBadRequest, response.CodeValidation, err.Error())
+			return
+		}
+		response.WriteError(c, http.StatusInternalServerError, response.CodeInternal, "failed to export incidents")
+		return
+	}
+
+	filename := fmt.Sprintf("incidents_%s.csv", time.Now().UTC().Format("2006-01-02"))
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Header("X-Export-Total", strconv.FormatInt(result.Total, 10))
+	c.Header("X-Export-Returned", strconv.Itoa(len(result.Items)))
+	c.Header("X-Export-Truncated", strconv.FormatBool(result.Truncated))
+	c.Status(http.StatusOK)
+
+	if _, err := c.Writer.Write(utf8BOM); err != nil {
+		return
+	}
+	w := csv.NewWriter(c.Writer)
+	if err := w.Write(incidentCSVHeader); err != nil {
+		return
+	}
+	for _, inc := range result.Items {
+		if err := w.Write(incidentCSVRow(inc)); err != nil {
+			return
+		}
+	}
+	w.Flush()
+	_ = w.Error()
+}
+
+func incidentCSVRow(inc domain.Incident) []string {
+	flowID := ""
+	if inc.FlowID != nil {
+		flowID = inc.FlowID.String()
+	}
+	srcMAC := ""
+	if inc.SrcMAC != nil {
+		srcMAC = *inc.SrcMAC
+	}
+	dstMAC := ""
+	if inc.DstMAC != nil {
+		dstMAC = *inc.DstMAC
+	}
+	return []string{
+		inc.ID.String(),
+		inc.CreatedAt.UTC().Format(time.RFC3339),
+		flowID,
+		inc.SrcIP.String(),
+		srcMAC,
+		inc.DstIP.String(),
+		dstMAC,
+		inc.AttackClass,
+		inc.Severity,
+		inc.Status,
+		strconv.FormatFloat(inc.MLConfidence, 'f', 4, 64),
+		inc.AgentVerdict,
+		inc.RecommendedAction,
+	}
+}

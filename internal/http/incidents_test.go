@@ -148,3 +148,64 @@ func TestIncidentsRejectsInvalidFilter(t *testing.T) {
 		t.Fatalf("status=%d", w.Code)
 	}
 }
+
+func TestIncidentsExportCSV(t *testing.T) {
+	id := uuid.New()
+	mac := "00:11:22:33:44:55"
+	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
+		id: {
+			ID: id, CreatedAt: time.Date(2026, 4, 4, 12, 0, 0, 0, time.UTC),
+			SrcIP: netip.MustParseAddr("10.0.0.1"), SrcMAC: &mac,
+			DstIP: netip.MustParseAddr("10.0.0.2"),
+			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
+			MLConfidence: 0.91, AgentVerdict: "DDoS подтверждён", RecommendedAction: "Изолировать узел",
+		},
+	}}
+	r := incidentsRouter(store)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=CRITICAL&status=OPEN", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	ct := w.Header().Get("Content-Type")
+	if ct != "text/csv; charset=utf-8" {
+		t.Fatalf("Content-Type=%q", ct)
+	}
+	cd := w.Header().Get("Content-Disposition")
+	if cd == "" || !bytes.Contains([]byte(cd), []byte("incidents_")) || !bytes.Contains([]byte(cd), []byte(".csv")) {
+		t.Fatalf("Content-Disposition=%q", cd)
+	}
+	body := w.Body.Bytes()
+	if len(body) < 3 || body[0] != 0xEF || body[1] != 0xBB || body[2] != 0xBF {
+		t.Fatalf("missing UTF-8 BOM")
+	}
+	text := string(body[3:])
+	if !bytes.Contains(body, []byte("incident_id")) {
+		t.Fatalf("missing header: %s", text)
+	}
+	if !bytes.Contains(body, []byte(id.String())) {
+		t.Fatalf("missing incident id in CSV")
+	}
+	if !bytes.Contains(body, []byte("DDoS подтверждён")) {
+		t.Fatalf("missing cyrillic verdict: %s", text)
+	}
+	if w.Header().Get("X-Export-Returned") != "1" {
+		t.Fatalf("X-Export-Returned=%s", w.Header().Get("X-Export-Returned"))
+	}
+}
+
+func TestIncidentsExportCSVValidation(t *testing.T) {
+	r := incidentsRouter(&incidentMem{items: map[uuid.UUID]domain.Incident{}})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/export?severity=NOPE", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	// Must be JSON error envelope, not an empty CSV download.
+	if !bytes.Contains(w.Body.Bytes(), []byte(`"error"`)) {
+		t.Fatalf("expected JSON error, got %s", w.Body.String())
+	}
+}

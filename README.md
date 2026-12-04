@@ -110,10 +110,14 @@ curl -s "http://localhost:8080/api/v1/incidents/<uuid>"
 curl -s -X PATCH "http://localhost:8080/api/v1/incidents/<uuid>" \
   -H "Content-Type: application/json" \
   -d '{"status":"ACKNOWLEDGED"}'
+# CSV export (UTF-8 BOM, filters severity/status/since/until; max 5000 rows)
+curl -s -OJ "http://localhost:8080/api/v1/incidents/export?severity=CRITICAL&status=OPEN"
 ```
 
 Допустимые PATCH-статусы: `ACKNOWLEDGED`, `RESOLVED`, `FALSE_POSITIVE`.  
 Переходы: `OPEN → ACKNOWLEDGED|RESOLVED|FALSE_POSITIVE`; `ACKNOWLEDGED → RESOLVED|FALSE_POSITIVE`; `RESOLVED`/`FALSE_POSITIVE` терминальны.
+
+**`GET /api/v1/incidents/export`:** `text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="incidents_YYYY-MM-DD.csv"`. Заголовки: `incident_id`, `created_at`, `flow_id`, `src_ip`, `src_mac`, `dst_ip`, `dst_mac`, `attack_class`, `severity`, `status`, `ml_confidence`, `agent_verdict`, `recommended_action`. Секреты не выгружаются. При усечении: `X-Export-Truncated: true`. Ошибки валидации — JSON `{error}`, не пустой CSV.
 
 ### Порты в `POST /api/v1/flows` (Sensor contract)
 

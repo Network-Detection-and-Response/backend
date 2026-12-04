@@ -79,6 +79,38 @@ func TestBruteForceMedium(t *testing.T) {
 	}
 }
 
+func TestBruteForceBelowThresholdNoIncident(t *testing.T) {
+	a := agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil)
+	v, err := a.EvaluateFlow(sampleFlow(), probs(0.42, 0.00, 0.00, 0.58), agent.Context{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != nil {
+		t.Fatalf("expected no incident below threshold, got %+v", v)
+	}
+}
+
+func TestDDoSBelowThresholdNoIncident(t *testing.T) {
+	a := agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil)
+	v, err := a.EvaluateFlow(sampleFlow(), probs(0.42, 0.00, 0.58, 0.00), agent.Context{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != nil {
+		t.Fatalf("expected no incident below threshold, got %+v", v)
+	}
+}
+
+func TestMissingProbabilityClassRejected(t *testing.T) {
+	a := agent.New(agent.Config{AttackThreshold: 0.60}, nil)
+	_, err := a.EvaluateFlow(sampleFlow(), map[string]float64{
+		domain.AttackNormal: 0.5, domain.AttackPortScan: 0.5,
+	}, agent.Context{})
+	if err == nil {
+		t.Fatal("expected error when required classes are missing")
+	}
+}
+
 func TestDDoSCriticalAtThreshold(t *testing.T) {
 	a := agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil)
 	v, err := a.EvaluateFlow(sampleFlow(), probs(0.05, 0.05, 0.85, 0.05), agent.Context{})

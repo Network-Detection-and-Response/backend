@@ -2,6 +2,7 @@ package incidents_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -74,6 +75,31 @@ func TestListCapsHugePageSize(t *testing.T) {
 	}
 	if res.PageSize != 100 {
 		t.Fatalf("page_size=%d want 100", res.PageSize)
+	}
+}
+
+func TestExportRespectsFilters(t *testing.T) {
+	crit := sampleIncident(domain.StatusOpen, domain.SeverityCritical)
+	low := sampleIncident(domain.StatusOpen, domain.SeverityLow)
+	svc := incidents.NewService(newMemStore(crit, low))
+
+	res, err := svc.Export(context.Background(), incidents.ListQuery{Severity: domain.SeverityCritical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Items) != 1 || res.Items[0].ID != crit.ID {
+		t.Fatalf("items=%v", res.Items)
+	}
+	if res.Truncated {
+		t.Fatal("unexpected truncation")
+	}
+}
+
+func TestExportRejectsInvalidSeverity(t *testing.T) {
+	svc := incidents.NewService(newMemStore())
+	_, err := svc.Export(context.Background(), incidents.ListQuery{Severity: "NOPE"})
+	if err == nil || !errors.Is(err, incidents.ErrValidation) {
+		t.Fatalf("err=%v", err)
 	}
 }
 

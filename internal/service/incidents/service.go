@@ -52,7 +52,13 @@ type ListResult struct {
 	Total    int64
 }
 
-func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
+const (
+	listPageSizeCap = 100 // API_CONTRACTS: cap page_size at 100
+	// MaxExportRows caps CSV downloads so a single request cannot dump the whole table.
+	MaxExportRows = 5000
+)
+
+func (s *Service) buildFilter(q ListQuery) (postgres.IncidentListFilter, int, int, error) {
 	page := q.Page
 	if page < 1 {
 		page = 1
@@ -61,21 +67,21 @@ func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
 	if pageSize < 1 {
 		pageSize = 20
 	}
-	if pageSize > 100 {
-		pageSize = 100 // API_CONTRACTS: cap page_size at 100
+	if pageSize > listPageSizeCap {
+		pageSize = listPageSizeCap
 	}
 
 	f := postgres.IncidentListFilter{Page: page, PageSize: pageSize}
 	if q.Severity != "" {
 		if _, ok := domain.ValidSeverities[q.Severity]; !ok {
-			return ListResult{}, fmt.Errorf("%w: invalid severity", ErrValidation)
+			return f, 0, 0, fmt.Errorf("%w: invalid severity", ErrValidation)
 		}
 		sev := q.Severity
 		f.Severity = &sev
 	}
 	if q.Status != "" {
 		if _, ok := domain.ValidStatuses[q.Status]; !ok {
-			return ListResult{}, fmt.Errorf("%w: invalid status", ErrValidation)
+			return f, 0, 0, fmt.Errorf("%w: invalid status", ErrValidation)
 		}
 		st := q.Status
 		f.Status = &st
@@ -83,7 +89,7 @@ func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
 	if q.Since != "" {
 		t, err := time.Parse(time.RFC3339, q.Since)
 		if err != nil {
-			return ListResult{}, fmt.Errorf("%w: since must be RFC3339", ErrValidation)
+			return f, 0, 0, fmt.Errorf("%w: since must be RFC3339", ErrValidation)
 		}
 		t = t.UTC()
 		f.Since = &t
@@ -91,13 +97,21 @@ func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
 	if q.Until != "" {
 		t, err := time.Parse(time.RFC3339, q.Until)
 		if err != nil {
-			return ListResult{}, fmt.Errorf("%w: until must be RFC3339", ErrValidation)
+			return f, 0, 0, fmt.Errorf("%w: until must be RFC3339", ErrValidation)
 		}
 		t = t.UTC()
 		f.Until = &t
 	}
 	if f.Since != nil && f.Until != nil && f.Until.Before(*f.Since) {
-		return ListResult{}, fmt.Errorf("%w: until must be >= since", ErrValidation)
+		return f, 0, 0, fmt.Errorf("%w: until must be >= since", ErrValidation)
+	}
+	return f, page, pageSize, nil
+}
+
+func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
+	f, page, pageSize, err := s.buildFilter(q)
+	if err != nil {
+		return ListResult{}, err
 	}
 
 	items, total, err := s.store.ListIncidents(ctx, f)
@@ -105,6 +119,54 @@ func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
 		return ListResult{}, err
 	}
 	return ListResult{Items: items, Page: page, PageSize: pageSize, Total: total}, nil
+}
+
+// ExportResult is a bounded incident dump for CSV download.
+type ExportResult struct {
+	Items     []domain.Incident
+	Total     int64
+	Truncated bool
+}
+
+// Export loads matching incidents up to MaxExportRows (paginated via store).
+func (s *Service) Export(ctx context.Context, q ListQuery) (ExportResult, error) {
+	q.Page = 1
+	q.PageSize = listPageSizeCap
+	f, _, pageSize, err := s.buildFilter(q)
+	if err != nil {
+		return ExportResult{}, err
+	}
+
+	var all []domain.Incident
+	var total int64
+	for {
+		f.Page = q.Page
+		f.PageSize = pageSize
+		items, t, err := s.store.ListIncidents(ctx, f)
+		if err != nil {
+			return ExportResult{}, err
+		}
+		total = t
+		if len(items) == 0 {
+			break
+		}
+		all = append(all, items...)
+		if len(all) >= int(total) {
+			break
+		}
+		if len(all) >= MaxExportRows {
+			all = all[:MaxExportRows]
+			return ExportResult{Items: all, Total: total, Truncated: total > int64(MaxExportRows)}, nil
+		}
+		if len(items) < pageSize {
+			break
+		}
+		q.Page++
+	}
+	if all == nil {
+		all = []domain.Incident{}
+	}
+	return ExportResult{Items: all, Total: total, Truncated: false}, nil
 }
 
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (domain.Incident, error) {

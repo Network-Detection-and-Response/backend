@@ -63,6 +63,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		if deps.IncidentService != nil {
 			inc := &handlers.Incidents{Service: deps.IncidentService}
 			v1.GET("/incidents", inc.List)
+			// /export must be registered before /:id so "export" is not parsed as a UUID.
+			v1.GET("/incidents/export", inc.ExportCSV)
 			v1.GET("/incidents/:id", inc.Get)
 			v1.PATCH("/incidents/:id", inc.Patch)
 		}
