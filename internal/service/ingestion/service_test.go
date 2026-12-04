@@ -18,17 +18,34 @@ import (
 type mockStore struct {
 	failInsert      bool
 	failIncident    bool
+	failOutbox      bool
 	idempotentFlows bool
 	flows           []domain.Flow
 	nodes           []domain.Node
 	edges           []domain.Edge
 	incidents       []domain.Incident
+	outbox          []domain.IncidentNotificationOutbox
+	schedules       []domain.WhitelistSchedule
 	insertFlowCalls int
 	insertIncCalls  int
+	insertOutCalls  int
 }
 
 func (m *mockStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
-	return fn(nil)
+	flows := append([]domain.Flow(nil), m.flows...)
+	nodes := append([]domain.Node(nil), m.nodes...)
+	edges := append([]domain.Edge(nil), m.edges...)
+	incidents := append([]domain.Incident(nil), m.incidents...)
+	outbox := append([]domain.IncidentNotificationOutbox(nil), m.outbox...)
+	if err := fn(nil); err != nil {
+		m.flows = flows
+		m.nodes = nodes
+		m.edges = edges
+		m.incidents = incidents
+		m.outbox = outbox
+		return err
+	}
+	return nil
 }
 
 func (m *mockStore) InsertFlows(ctx context.Context, tx pgx.Tx, flows []domain.Flow) error {
@@ -65,7 +82,7 @@ func (m *mockStore) UpsertEdge(ctx context.Context, tx pgx.Tx, edge domain.Edge)
 }
 
 func (m *mockStore) ListEnabledWhitelistSchedules(ctx context.Context) ([]domain.WhitelistSchedule, error) {
-	return nil, nil
+	return m.schedules, nil
 }
 
 func (m *mockStore) CountRecentFlowsBySrcIP(ctx context.Context, srcIP netip.Addr, since time.Time) (int64, error) {
@@ -88,6 +105,21 @@ func (m *mockStore) InsertIncident(ctx context.Context, tx pgx.Tx, inc domain.In
 	}
 	m.incidents = append(m.incidents, inc)
 	return nil
+}
+
+func (m *mockStore) InsertIncidentCreatedOutbox(ctx context.Context, tx pgx.Tx, inc domain.Incident) (domain.IncidentNotificationOutbox, error) {
+	m.insertOutCalls++
+	if m.failOutbox {
+		return domain.IncidentNotificationOutbox{}, errors.New("outbox insert failed")
+	}
+	row := domain.IncidentNotificationOutbox{
+		ID:         uuid.New(),
+		IncidentID: inc.ID,
+		EventType:  domain.OutboxEventIncidentCreated,
+		Status:     domain.OutboxStatusPending,
+	}
+	m.outbox = append(m.outbox, row)
+	return row, nil
 }
 
 type mockPredictor struct {
@@ -478,5 +510,142 @@ func TestServiceNoIncidentAlertWhenInsertFails(t *testing.T) {
 	}
 	if len(rt.events) != 2 {
 		t.Fatalf("expected FLOW_STATS+TOPOLOGY_UPDATED only, got %d", len(rt.events))
+	}
+}
+
+func attackPred(flowID uuid.UUID) *mockPredictor {
+	return &mockPredictor{
+		configured: true,
+		preds: []ml.Prediction{{
+			FlowID: flowID,
+			Probabilities: map[string]float64{
+				"Normal": 0.05, "PortScan": 0.80, "DDoS": 0.10, "BruteForce": 0.05,
+			},
+		}},
+	}
+}
+
+func TestServiceCreatesIncidentWithPersonalOutbox(t *testing.T) {
+	store := &mockStore{}
+	flowID := uuid.New()
+	svc := NewService(store, Options{
+		Predictor:     attackPred(flowID),
+		DecisionStore: store,
+		Agent:         agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil),
+	})
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(),
+		Flows: []domain.Flow{{
+			ID: flowID, SrcIP: netip.MustParseAddr("1.1.1.1"), DstIP: netip.MustParseAddr("2.2.2.2"),
+			Protocol: "TCP", ObservedAt: time.Now().UTC(),
+		}},
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.incidents) != 1 || len(store.outbox) != 1 {
+		t.Fatalf("incidents=%d outbox=%d", len(store.incidents), len(store.outbox))
+	}
+	if store.outbox[0].IncidentID != store.incidents[0].ID {
+		t.Fatal("outbox incident_id mismatch")
+	}
+	if store.outbox[0].EventType != domain.OutboxEventIncidentCreated {
+		t.Fatalf("event_type=%s", store.outbox[0].EventType)
+	}
+}
+
+func TestServiceRollsBackIncidentWhenOutboxFails(t *testing.T) {
+	store := &mockStore{failOutbox: true}
+	rt := &mockRealtime{}
+	flowID := uuid.New()
+	svc := NewService(store, Options{
+		Predictor:     attackPred(flowID),
+		DecisionStore: store,
+		Agent:         agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil),
+		Realtime:      rt,
+	})
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(),
+		Flows: []domain.Flow{{
+			ID: flowID, SrcIP: netip.MustParseAddr("1.1.1.1"), DstIP: netip.MustParseAddr("2.2.2.2"),
+			Protocol: "TCP", ObservedAt: time.Now().UTC(),
+		}},
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.incidents) != 0 || len(store.outbox) != 0 {
+		t.Fatalf("expected full rollback, incidents=%d outbox=%d", len(store.incidents), len(store.outbox))
+	}
+	if store.insertIncCalls != 1 || store.insertOutCalls != 1 {
+		t.Fatalf("calls insertInc=%d insertOut=%d", store.insertIncCalls, store.insertOutCalls)
+	}
+	if svc.IncidentFailures() != 1 {
+		t.Fatalf("incidentFails=%d, want 1", svc.IncidentFailures())
+	}
+	for _, e := range rt.events {
+		if e.Type == realtime.TypeIncidentAlert {
+			t.Fatal("must not publish INCIDENT_ALERT after outbox rollback")
+		}
+	}
+}
+
+func TestServiceNoOutboxForFalsePositive(t *testing.T) {
+	store := &mockStore{}
+	flowID := uuid.New()
+	src := netip.MustParseAddr("1.1.1.1")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	store.schedules = []domain.WhitelistSchedule{{
+		ID: uuid.New(), Name: "maint", SrcIP: &src,
+		StartTime:  time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		EndTime:    time.Date(1970, 1, 1, 23, 59, 59, 0, time.UTC),
+		DaysOfWeek: []int16{0, 1, 2, 3, 4, 5, 6},
+		Enabled:    true,
+	}}
+	svc := NewService(store, Options{
+		Predictor:     attackPred(flowID),
+		DecisionStore: store,
+		Agent:         agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil),
+	})
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(),
+		Flows: []domain.Flow{{
+			ID: flowID, SrcIP: src, DstIP: netip.MustParseAddr("2.2.2.2"),
+			Protocol: "TCP", ObservedAt: now,
+		}},
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.incidents) != 1 {
+		t.Fatalf("expected FP incident, got %d", len(store.incidents))
+	}
+	if store.incidents[0].Status != domain.StatusFalsePositive {
+		t.Fatalf("status=%s", store.incidents[0].Status)
+	}
+	if len(store.outbox) != 0 || store.insertOutCalls != 0 {
+		t.Fatalf("FALSE_POSITIVE must not write personal outbox, outbox=%d calls=%d",
+			len(store.outbox), store.insertOutCalls)
+	}
+}
+
+func TestServiceSkipsOutboxOnDuplicateFlow(t *testing.T) {
+	flowID := uuid.New()
+	existing := domain.Incident{ID: uuid.New(), FlowID: &flowID, Status: domain.StatusOpen}
+	store := &mockStore{incidents: []domain.Incident{existing}}
+	svc := NewService(store, Options{
+		Predictor:     attackPred(flowID),
+		DecisionStore: store,
+		Agent:         agent.New(agent.Config{AttackThreshold: 0.60, DDoSCriticalThreshold: 0.85}, nil),
+	})
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(),
+		Flows: []domain.Flow{{
+			ID: flowID, SrcIP: netip.MustParseAddr("1.1.1.1"), DstIP: netip.MustParseAddr("2.2.2.2"),
+			Protocol: "TCP", ObservedAt: time.Now().UTC(),
+		}},
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.incidents) != 1 || store.insertIncCalls != 0 || store.insertOutCalls != 0 {
+		t.Fatalf("duplicate flow must skip insert, incidents=%d incCalls=%d outCalls=%d",
+			len(store.incidents), store.insertIncCalls, store.insertOutCalls)
 	}
 }

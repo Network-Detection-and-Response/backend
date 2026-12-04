@@ -195,7 +195,9 @@ curl -s "http://localhost:8080/api/v1/stats/timeseries?period=1h"
 
 **Привязка аккаунта:** `POST /api/v1/telegram/link-token`, `GET|DELETE /api/v1/telegram/link` (session + CSRF). Deep link из `TELEGRAM_BOT_USERNAME`. Токены — только SHA-256 hash в `telegram_link_tokens`.
 
-**Настройки персональных уведомлений (этап 3.1):** `GET|PUT /api/v1/telegram/notification-settings` (session; PUT + CSRF). Defaults: `telegram_enabled=true`, `min_severity=HIGH`. Доставка сообщений — следующие подэтапы.
+**Настройки персональных уведомлений (этап 3.1):** `GET|PUT /api/v1/telegram/notification-settings` (session; PUT + CSRF). Defaults: `telegram_enabled=true`, `min_severity=HIGH`.
+
+**Outbox (этап 3.2):** при создании нового инцидента (не `FALSE_POSITIVE`) в той же TX пишется `incident_notification_outbox` (`incident.created`). Partial UNIQUE на `incidents.flow_id`. Fan-out/send — следующие подэтапы. Legacy ops-notifier по-прежнему in-memory.
 
 **Bot long polling (Этап 2):** при `TELEGRAM_ENABLED=true` и непустом `TELEGRAM_BOT_TOKEN` Backend запускает один `getUpdates` loop (`TELEGRAM_POLLING_TIMEOUT`). Команды: `/start TOKEN`, `/help`, `/status`, `/unlink confirm`. Включайте polling только на одной реплике. Токен бота не логируется.
 

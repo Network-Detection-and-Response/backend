@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// ErrIncidentFlowDuplicate is returned when a non-null flow_id already has an incident
+// (partial unique index incidents_flow_id_uidx).
+var ErrIncidentFlowDuplicate = errors.New("incident already exists for flow_id")
 
 // IncidentListFilter holds validated list query parameters.
 type IncidentListFilter struct {
@@ -28,6 +33,7 @@ type execer interface {
 }
 
 // InsertIncident stores a new incident. Pass tx=nil to use the pool directly.
+// It does not begin its own transaction; callers must pass an open tx for atomic multi-step writes.
 func (s *Store) InsertIncident(ctx context.Context, tx pgx.Tx, inc domain.Incident) error {
 	var ex execer = s.pool
 	if tx != nil {
@@ -64,9 +70,24 @@ INSERT INTO incidents (
 		inc.AgentVerdict, inc.RecommendedAction, summary,
 	)
 	if err != nil {
+		if isIncidentFlowUniqueViolation(err) {
+			return ErrIncidentFlowDuplicate
+		}
 		return fmt.Errorf("insert incident: %w", err)
 	}
 	return nil
+}
+
+func isIncidentFlowUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return false
+	}
+	if pgErr.ConstraintName == "incidents_flow_id_uidx" {
+		return true
+	}
+	// Unique indexes may appear only in the message text depending on driver/version.
+	return strings.Contains(pgErr.Message, "incidents_flow_id_uidx")
 }
 
 // HasIncidentForFlowID reports whether an incident already exists for the flow.

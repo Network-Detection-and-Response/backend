@@ -40,3 +40,12 @@ func TestDefaultUserNotificationSettings(t *testing.T) {
 		t.Fatalf("default min_severity = %s, want HIGH", s.MinSeverity)
 	}
 }
+
+func TestShouldEnqueuePersonalOutbox(t *testing.T) {
+	if !ShouldEnqueuePersonalOutbox(StatusOpen) {
+		t.Fatal("OPEN should enqueue personal outbox")
+	}
+	if ShouldEnqueuePersonalOutbox(StatusFalsePositive) {
+		t.Fatal("FALSE_POSITIVE must not enqueue personal outbox")
+	}
+}

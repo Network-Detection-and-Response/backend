@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/integrations/ml"
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
+	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -32,10 +34,12 @@ type Predictor interface {
 
 // DecisionStore loads whitelist/history and persists incidents after ML.
 type DecisionStore interface {
+	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
 	ListEnabledWhitelistSchedules(ctx context.Context) ([]domain.WhitelistSchedule, error)
 	CountRecentFlowsBySrcIP(ctx context.Context, srcIP netip.Addr, since time.Time) (int64, error)
 	HasIncidentForFlowID(ctx context.Context, flowID uuid.UUID) (bool, error)
 	InsertIncident(ctx context.Context, tx pgx.Tx, inc domain.Incident) error
+	InsertIncidentCreatedOutbox(ctx context.Context, tx pgx.Tx, inc domain.Incident) (domain.IncidentNotificationOutbox, error)
 }
 
 // Service persists accepted batches, then optionally scores them with ML and
@@ -232,7 +236,26 @@ func (s *Service) scoreAndDecide(ctx context.Context, job BatchJob) {
 		}
 
 		inc := verdict.ToIncident(flow)
-		if err := s.decisions.InsertIncident(ctx, nil, inc); err != nil {
+		enqueueOutbox := domain.ShouldEnqueuePersonalOutbox(inc.Status)
+		err = s.decisions.WithinTx(ctx, func(tx pgx.Tx) error {
+			if err := s.decisions.InsertIncident(ctx, tx, inc); err != nil {
+				return err
+			}
+			if !enqueueOutbox {
+				return nil
+			}
+			_, err := s.decisions.InsertIncidentCreatedOutbox(ctx, tx, inc)
+			return err
+		})
+		if err != nil {
+			if errors.Is(err, postgres.ErrIncidentFlowDuplicate) {
+				s.log.Info("incident_skip_duplicate",
+					"batch_id", job.BatchID.String(),
+					"flow_id", flow.ID.String(),
+					"reason", "flow_id_unique",
+				)
+				continue
+			}
 			s.incidentFails.Add(1)
 			s.log.Error("incident_insert_failed",
 				"batch_id", job.BatchID.String(),
@@ -248,6 +271,7 @@ func (s *Service) scoreAndDecide(ctx context.Context, job BatchJob) {
 			"attack_class", inc.AttackClass,
 			"severity", inc.Severity,
 			"status", inc.Status,
+			"personal_outbox", enqueueOutbox,
 		)
 		if s.notifier != nil {
 			s.notifier.Enqueue(inc)
