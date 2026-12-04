@@ -144,6 +144,10 @@ func (m *botMemStore) UpsertUserNotificationSettings(ctx context.Context, settin
 	return settings, nil
 }
 
+func (m *botMemStore) CancelPendingTelegramDeliveriesForUser(ctx context.Context, userID uuid.UUID) (int64, error) {
+	return 0, nil
+}
+
 func (m *botMemStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

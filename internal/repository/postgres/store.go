@@ -10,6 +10,9 @@ import (
 // Store groups PostgreSQL repositories that share a connection pool.
 type Store struct {
 	pool *pgxpool.Pool
+	// FanoutInterrupt, when set, runs inside the fan-out TX after an outbox claim
+	// and before deliveries are inserted. Used by integration tests to force rollback.
+	FanoutInterrupt func(ctx context.Context) error
 }
 
 // NewStore wraps a pool.

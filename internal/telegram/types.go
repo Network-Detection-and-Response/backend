@@ -39,5 +39,10 @@ type apiResponse struct {
 	OK          bool            `json:"ok"`
 	Description string          `json:"description"`
 	ErrorCode   int             `json:"error_code"`
+	Parameters  *apiParameters  `json:"parameters"`
 	Result      json.RawMessage `json:"result"`
+}
+
+type apiParameters struct {
+	RetryAfter int `json:"retry_after"`
 }

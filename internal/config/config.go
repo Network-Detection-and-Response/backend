@@ -10,46 +10,56 @@ import (
 
 // Config holds runtime settings loaded from the environment.
 type Config struct {
-	HTTPAddr              string
-	ReadTimeout           time.Duration
-	WriteTimeout          time.Duration
-	IdleTimeout           time.Duration
-	ShutdownTimeout       time.Duration
-	DatabaseURL           string
-	SensorAPIKey          string
-	MLEnabled             bool
-	MLServiceURL          string
-	MLTimeout             time.Duration
-	AttackThreshold       float64
-	DDoSCriticalThreshold float64
-	CORSAllowedOrigins    []string
-	MaxBodyBytes          int64
-	MaxFlowsPerBatch      int
-	QueueCapacity         int
-	WorkerCount           int
-	PersistMaxAttempts    int
-	PersistRetryBaseDelay time.Duration
-	TelegramBotToken         string
-	TelegramChatID           string
-	TelegramAPIBaseURL       string
-	TelegramQueueCapacity    int
-	TelegramMaxAttempts      int
-	TelegramRetryBase        time.Duration
-	TelegramHTTPTimeout      time.Duration
-	TelegramBotURL           string
-	TelegramBotUsername      string
-	TelegramLinkTokenTTL     time.Duration
-	TelegramFeatureEnabled   bool // TELEGRAM_ENABLED — master switch for bot polling
-	TelegramPollingTimeout   time.Duration
-	TelegramPollingRetryBase time.Duration
-	LLMAPIKey             string
-	LLMBaseURL            string
-	AttackWindow          time.Duration
-	WSClientBuffer        int
-	WSWriteWait           time.Duration
-	WSPongWait            time.Duration
-	WSPingPeriod          time.Duration
-	LogLevel              string
+	HTTPAddr                   string
+	ReadTimeout                time.Duration
+	WriteTimeout               time.Duration
+	IdleTimeout                time.Duration
+	ShutdownTimeout            time.Duration
+	DatabaseURL                string
+	SensorAPIKey               string
+	MLEnabled                  bool
+	MLServiceURL               string
+	MLTimeout                  time.Duration
+	AttackThreshold            float64
+	DDoSCriticalThreshold      float64
+	CORSAllowedOrigins         []string
+	MaxBodyBytes               int64
+	MaxFlowsPerBatch           int
+	QueueCapacity              int
+	WorkerCount                int
+	PersistMaxAttempts         int
+	PersistRetryBaseDelay      time.Duration
+	TelegramBotToken           string
+	TelegramChatID             string
+	TelegramAPIBaseURL         string
+	TelegramQueueCapacity      int
+	TelegramMaxAttempts        int
+	TelegramRetryBase          time.Duration
+	TelegramHTTPTimeout        time.Duration
+	TelegramBotURL             string
+	TelegramBotUsername        string
+	TelegramLinkTokenTTL       time.Duration
+	TelegramFeatureEnabled     bool // TELEGRAM_ENABLED — master switch for bot polling
+	TelegramPollingTimeout     time.Duration
+	TelegramPollingRetryBase   time.Duration
+	TelegramFanoutEnabled      bool // TELEGRAM_FANOUT_ENABLED — personal outbox fan-out worker
+	TelegramFanoutPollInterval time.Duration
+	TelegramFanoutBatchSize    int
+	TelegramSendEnabled        bool // TELEGRAM_SEND_ENABLED — personal delivery send worker
+	TelegramSendPollInterval   time.Duration
+	TelegramSendBatchSize      int
+	TelegramSendStaleLock      time.Duration
+	TelegramSendMaxAttempts    int
+	TelegramSendRetryMaxAge    time.Duration
+	TelegramSendRetryBase      time.Duration
+	LLMAPIKey                  string
+	LLMBaseURL                 string
+	AttackWindow               time.Duration
+	WSClientBuffer             int
+	WSWriteWait                time.Duration
+	WSPongWait                 time.Duration
+	WSPingPeriod               time.Duration
+	LogLevel                   string
 	// Auth / session cookies
 	SessionTTL            time.Duration
 	AuthCookieSecure      bool
@@ -80,37 +90,47 @@ func Load() (Config, error) {
 			"CORS_ALLOWED_ORIGINS",
 			"http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
 		)),
-		MaxBodyBytes:          getInt64("MAX_BODY_BYTES", 1<<20), // 1 MiB
-		MaxFlowsPerBatch:      getInt("MAX_FLOWS_PER_BATCH", 500),
-		QueueCapacity:         getInt("QUEUE_CAPACITY", 100),
-		WorkerCount:           getInt("WORKER_COUNT", 2),
-		PersistMaxAttempts:    getInt("PERSIST_MAX_ATTEMPTS", 3),
-		PersistRetryBaseDelay: getDuration("PERSIST_RETRY_BASE_DELAY", 100*time.Millisecond),
-		TelegramBotToken:         os.Getenv("TELEGRAM_BOT_TOKEN"),
-		TelegramChatID:           os.Getenv("TELEGRAM_CHAT_ID"),
-		TelegramAPIBaseURL:       strings.TrimRight(strings.TrimSpace(getEnv("TELEGRAM_API_BASE_URL", "https://api.telegram.org")), "/"),
-		TelegramQueueCapacity:    getInt("TELEGRAM_QUEUE_CAPACITY", 100),
-		TelegramMaxAttempts:      getInt("TELEGRAM_MAX_ATTEMPTS", 3),
-		TelegramRetryBase:        getDuration("TELEGRAM_RETRY_BASE_DELAY", 500*time.Millisecond),
-		TelegramHTTPTimeout:      getDuration("TELEGRAM_HTTP_TIMEOUT", 10*time.Second),
-		TelegramBotURL:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_URL")),
-		TelegramBotUsername:      strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
-		TelegramLinkTokenTTL:     getDuration("TELEGRAM_LINK_TOKEN_TTL", 10*time.Minute),
-		TelegramFeatureEnabled:   getBool("TELEGRAM_ENABLED", false),
-		TelegramPollingTimeout:   getDuration("TELEGRAM_POLLING_TIMEOUT", 30*time.Second),
-		TelegramPollingRetryBase: getDuration("TELEGRAM_POLLING_RETRY_BASE", 2*time.Second),
-		LLMAPIKey:             os.Getenv("LLM_API_KEY"),
-		LLMBaseURL:            strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
-		AttackWindow:          getDuration("ATTACK_WINDOW", 15*time.Minute),
-		WSClientBuffer:        getInt("WS_CLIENT_BUFFER", 64),
-		WSWriteWait:           getDuration("WS_WRITE_WAIT", 10*time.Second),
-		WSPongWait:            getDuration("WS_PONG_WAIT", 60*time.Second),
-		WSPingPeriod:          getDuration("WS_PING_PERIOD", 54*time.Second),
-		LogLevel:              getEnv("LOG_LEVEL", "info"),
-		SessionTTL:            getDuration("SESSION_TTL", 7*24*time.Hour),
-		AuthRateLimitRegister: getInt("AUTH_RATE_LIMIT_REGISTER", 5),
-		AuthRateLimitLogin:    getInt("AUTH_RATE_LIMIT_LOGIN", 10),
-		AuthRateLimitWindow:   getDuration("AUTH_RATE_LIMIT_WINDOW", 15*time.Minute),
+		MaxBodyBytes:               getInt64("MAX_BODY_BYTES", 1<<20), // 1 MiB
+		MaxFlowsPerBatch:           getInt("MAX_FLOWS_PER_BATCH", 500),
+		QueueCapacity:              getInt("QUEUE_CAPACITY", 100),
+		WorkerCount:                getInt("WORKER_COUNT", 2),
+		PersistMaxAttempts:         getInt("PERSIST_MAX_ATTEMPTS", 3),
+		PersistRetryBaseDelay:      getDuration("PERSIST_RETRY_BASE_DELAY", 100*time.Millisecond),
+		TelegramBotToken:           os.Getenv("TELEGRAM_BOT_TOKEN"),
+		TelegramChatID:             os.Getenv("TELEGRAM_CHAT_ID"),
+		TelegramAPIBaseURL:         strings.TrimRight(strings.TrimSpace(getEnv("TELEGRAM_API_BASE_URL", "https://api.telegram.org")), "/"),
+		TelegramQueueCapacity:      getInt("TELEGRAM_QUEUE_CAPACITY", 100),
+		TelegramMaxAttempts:        getInt("TELEGRAM_MAX_ATTEMPTS", 3),
+		TelegramRetryBase:          getDuration("TELEGRAM_RETRY_BASE_DELAY", 500*time.Millisecond),
+		TelegramHTTPTimeout:        getDuration("TELEGRAM_HTTP_TIMEOUT", 10*time.Second),
+		TelegramBotURL:             strings.TrimSpace(os.Getenv("TELEGRAM_BOT_URL")),
+		TelegramBotUsername:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_USERNAME")),
+		TelegramLinkTokenTTL:       getDuration("TELEGRAM_LINK_TOKEN_TTL", 10*time.Minute),
+		TelegramFeatureEnabled:     getBool("TELEGRAM_ENABLED", false),
+		TelegramPollingTimeout:     getDuration("TELEGRAM_POLLING_TIMEOUT", 30*time.Second),
+		TelegramPollingRetryBase:   getDuration("TELEGRAM_POLLING_RETRY_BASE", 2*time.Second),
+		TelegramFanoutEnabled:      getBool("TELEGRAM_FANOUT_ENABLED", false),
+		TelegramFanoutPollInterval: getDuration("TELEGRAM_FANOUT_POLL_INTERVAL", 2*time.Second),
+		TelegramFanoutBatchSize:    getInt("TELEGRAM_FANOUT_BATCH_SIZE", 20),
+		TelegramSendEnabled:        getBool("TELEGRAM_SEND_ENABLED", false),
+		TelegramSendPollInterval:   getDuration("TELEGRAM_SEND_POLL_INTERVAL", 2*time.Second),
+		TelegramSendBatchSize:      getInt("TELEGRAM_SEND_BATCH_SIZE", 20),
+		TelegramSendStaleLock:      getDuration("TELEGRAM_SEND_STALE_LOCK", 2*time.Minute),
+		TelegramSendMaxAttempts:    getInt("TELEGRAM_SEND_MAX_ATTEMPTS", 8),
+		TelegramSendRetryMaxAge:    getDuration("TELEGRAM_SEND_RETRY_MAX_AGE", 24*time.Hour),
+		TelegramSendRetryBase:      getDuration("TELEGRAM_SEND_RETRY_BASE_DELAY", 500*time.Millisecond),
+		LLMAPIKey:                  os.Getenv("LLM_API_KEY"),
+		LLMBaseURL:                 strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		AttackWindow:               getDuration("ATTACK_WINDOW", 15*time.Minute),
+		WSClientBuffer:             getInt("WS_CLIENT_BUFFER", 64),
+		WSWriteWait:                getDuration("WS_WRITE_WAIT", 10*time.Second),
+		WSPongWait:                 getDuration("WS_PONG_WAIT", 60*time.Second),
+		WSPingPeriod:               getDuration("WS_PING_PERIOD", 54*time.Second),
+		LogLevel:                   getEnv("LOG_LEVEL", "info"),
+		SessionTTL:                 getDuration("SESSION_TTL", 7*24*time.Hour),
+		AuthRateLimitRegister:      getInt("AUTH_RATE_LIMIT_REGISTER", 5),
+		AuthRateLimitLogin:         getInt("AUTH_RATE_LIMIT_LOGIN", 10),
+		AuthRateLimitWindow:        getDuration("AUTH_RATE_LIMIT_WINDOW", 15*time.Minute),
 	}
 
 	// AUTH_COOKIE_SECURE defaults to true (production-safe). Local HTTP must set AUTH_COOKIE_SECURE=false explicitly.
@@ -215,6 +235,30 @@ func (c Config) validate() error {
 	}
 	if c.TelegramPollingRetryBase <= 0 {
 		return fmt.Errorf("TELEGRAM_POLLING_RETRY_BASE must be positive")
+	}
+	if c.TelegramFanoutPollInterval <= 0 {
+		return fmt.Errorf("TELEGRAM_FANOUT_POLL_INTERVAL must be positive")
+	}
+	if c.TelegramFanoutBatchSize <= 0 {
+		return fmt.Errorf("TELEGRAM_FANOUT_BATCH_SIZE must be positive")
+	}
+	if c.TelegramSendPollInterval <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_POLL_INTERVAL must be positive")
+	}
+	if c.TelegramSendBatchSize <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_BATCH_SIZE must be positive")
+	}
+	if c.TelegramSendStaleLock <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_STALE_LOCK must be positive")
+	}
+	if c.TelegramSendMaxAttempts <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_MAX_ATTEMPTS must be positive")
+	}
+	if c.TelegramSendRetryMaxAge <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_RETRY_MAX_AGE must be positive")
+	}
+	if c.TelegramSendRetryBase <= 0 {
+		return fmt.Errorf("TELEGRAM_SEND_RETRY_BASE_DELAY must be positive")
 	}
 	if c.WSClientBuffer <= 0 {
 		return fmt.Errorf("WS_CLIENT_BUFFER must be positive")

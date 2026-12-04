@@ -91,6 +91,16 @@ FROM incident_notification_outbox
 WHERE incident_id = $1 AND event_type = $2`, incidentID, eventType)
 }
 
+// GetOutboxByID loads one outbox row by primary key or pgx.ErrNoRows.
+func (s *Store) GetOutboxByID(ctx context.Context, id uuid.UUID) (domain.IncidentNotificationOutbox, error) {
+	return s.scanOutbox(ctx, s.pool, `
+SELECT id, incident_id, event_type, payload, status, attempts,
+       next_attempt_at, locked_at, locked_by, processed_at, last_error,
+       created_at, updated_at
+FROM incident_notification_outbox
+WHERE id = $1`, id)
+}
+
 func (s *Store) scanOutbox(ctx context.Context, q queryRower, sql string, args ...any) (domain.IncidentNotificationOutbox, error) {
 	var out domain.IncidentNotificationOutbox
 	err := q.QueryRow(ctx, sql, args...).Scan(

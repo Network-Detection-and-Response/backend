@@ -35,6 +35,7 @@ type LinkStore interface {
 	DeleteTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (int64, error)
 	GetUserNotificationSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error)
 	UpsertUserNotificationSettings(ctx context.Context, settings domain.UserNotificationSettings) (domain.UserNotificationSettings, error)
+	CancelPendingTelegramDeliveriesForUser(ctx context.Context, userID uuid.UUID) (int64, error)
 	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
 }
 
@@ -152,8 +153,13 @@ func (s *Service) GetLinkStatus(ctx context.Context, userID uuid.UUID) (LinkStat
 }
 
 // Unlink removes the Telegram binding for the authenticated user only.
+// Pending personal deliveries for this user are cancelled; history is retained.
 func (s *Service) Unlink(ctx context.Context, userID uuid.UUID) error {
 	_, err := s.Store.DeleteTelegramLinkByUserID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	_, err = s.Store.CancelPendingTelegramDeliveriesForUser(ctx, userID)
 	return err
 }
 
@@ -179,13 +185,26 @@ func (s *Service) GetLinkStatusByTelegramUserID(ctx context.Context, telegramUse
 }
 
 // UnlinkByTelegramUserID removes only the binding for this Telegram user (bot /unlink confirm).
+// Pending personal deliveries for the linked NDR user are cancelled; history is retained.
 func (s *Service) UnlinkByTelegramUserID(ctx context.Context, telegramUserID int64) (bool, error) {
 	if telegramUserID == 0 {
 		return false, nil
 	}
+	link, err := s.Store.GetTelegramLinkByTelegramUserID(ctx, telegramUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	n, err := s.Store.DeleteTelegramLinkByTelegramUserID(ctx, telegramUserID)
 	if err != nil {
 		return false, err
+	}
+	if n > 0 {
+		if _, cerr := s.Store.CancelPendingTelegramDeliveriesForUser(ctx, link.UserID); cerr != nil {
+			return true, cerr
+		}
 	}
 	return n > 0, nil
 }
@@ -196,7 +215,7 @@ type NotificationSettingsView struct {
 	TelegramEnabled bool
 	MinSeverity     string
 	CanReceive      bool
-	Reason          string // empty when CanReceive; otherwise not_linked / disabled
+	Reason          string // empty when CanReceive; otherwise not_linked / disabled / unreachable
 }
 
 // GetNotificationSettings returns persisted settings or product defaults (no write on GET).
@@ -209,14 +228,16 @@ func (s *Service) GetNotificationSettings(ctx context.Context, userID uuid.UUID)
 	if err != nil {
 		return NotificationSettingsView{}, err
 	}
-	linked, err := s.hasLink(ctx, userID)
+	link, linked, unreachable, err := s.linkState(ctx, userID)
+	_ = link
 	if err != nil {
 		return NotificationSettingsView{}, err
 	}
-	return buildSettingsView(settings, linked), nil
+	return buildSettingsView(settings, linked, unreachable), nil
 }
 
 // UpdateNotificationSettings upserts settings for the authenticated user only.
+// Transition telegram_enabled true→false cancels pending/retry deliveries for this user.
 func (s *Service) UpdateNotificationSettings(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -231,6 +252,11 @@ func (s *Service) UpdateNotificationSettings(
 		return NotificationSettingsView{}, ErrInvalidMinSeverity
 	}
 
+	prev, err := s.loadSettings(ctx, userID)
+	if err != nil {
+		return NotificationSettingsView{}, err
+	}
+
 	now := s.Now()
 	saved, err := s.Store.UpsertUserNotificationSettings(ctx, domain.UserNotificationSettings{
 		UserID:          userID,
@@ -242,11 +268,18 @@ func (s *Service) UpdateNotificationSettings(
 	if err != nil {
 		return NotificationSettingsView{}, err
 	}
-	linked, err := s.hasLink(ctx, userID)
+
+	if prev.TelegramEnabled && !telegramEnabled {
+		if _, cerr := s.Store.CancelPendingTelegramDeliveriesForUser(ctx, userID); cerr != nil {
+			return NotificationSettingsView{}, cerr
+		}
+	}
+
+	_, linked, unreachable, err := s.linkState(ctx, userID)
 	if err != nil {
 		return NotificationSettingsView{}, err
 	}
-	return buildSettingsView(saved, linked), nil
+	return buildSettingsView(saved, linked, unreachable), nil
 }
 
 func (s *Service) loadSettings(ctx context.Context, userID uuid.UUID) (domain.UserNotificationSettings, error) {
@@ -258,17 +291,22 @@ func (s *Service) loadSettings(ctx context.Context, userID uuid.UUID) (domain.Us
 }
 
 func (s *Service) hasLink(ctx context.Context, userID uuid.UUID) (bool, error) {
-	_, err := s.Store.GetTelegramLinkByUserID(ctx, userID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	_, linked, _, err := s.linkState(ctx, userID)
+	return linked, err
 }
 
-func buildSettingsView(settings domain.UserNotificationSettings, linked bool) NotificationSettingsView {
+func (s *Service) linkState(ctx context.Context, userID uuid.UUID) (domain.UserTelegramLink, bool, bool, error) {
+	link, err := s.Store.GetTelegramLinkByUserID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.UserTelegramLink{}, false, false, nil
+	}
+	if err != nil {
+		return domain.UserTelegramLink{}, false, false, err
+	}
+	return link, true, !domain.IsTelegramLinkReachable(&link), nil
+}
+
+func buildSettingsView(settings domain.UserNotificationSettings, linked, unreachable bool) NotificationSettingsView {
 	view := NotificationSettingsView{
 		TelegramLinked:  linked,
 		TelegramEnabled: settings.TelegramEnabled,
@@ -278,6 +316,9 @@ func buildSettingsView(settings domain.UserNotificationSettings, linked bool) No
 	case !linked:
 		view.CanReceive = false
 		view.Reason = "not_linked"
+	case unreachable:
+		view.CanReceive = false
+		view.Reason = "unreachable"
 	case !settings.TelegramEnabled:
 		view.CanReceive = false
 		view.Reason = "disabled"

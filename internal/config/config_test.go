@@ -54,6 +54,27 @@ func TestLoadOptionalServicesDoNotBlock(t *testing.T) {
 	if cfg.TelegramPollingTimeout.String() != "30s" {
 		t.Fatalf("default TELEGRAM_POLLING_TIMEOUT = %s, want 30s", cfg.TelegramPollingTimeout)
 	}
+	if cfg.TelegramFanoutEnabled {
+		t.Fatal("TELEGRAM_FANOUT_ENABLED must default to false")
+	}
+	if cfg.TelegramFanoutPollInterval.String() != "2s" {
+		t.Fatalf("default TELEGRAM_FANOUT_POLL_INTERVAL = %s, want 2s", cfg.TelegramFanoutPollInterval)
+	}
+	if cfg.TelegramFanoutBatchSize != 20 {
+		t.Fatalf("default TELEGRAM_FANOUT_BATCH_SIZE = %d, want 20", cfg.TelegramFanoutBatchSize)
+	}
+	if cfg.TelegramSendEnabled {
+		t.Fatal("TELEGRAM_SEND_ENABLED must default to false")
+	}
+	if cfg.TelegramSendPollInterval.String() != "2s" {
+		t.Fatalf("default TELEGRAM_SEND_POLL_INTERVAL = %s, want 2s", cfg.TelegramSendPollInterval)
+	}
+	if cfg.TelegramSendBatchSize != 20 {
+		t.Fatalf("default TELEGRAM_SEND_BATCH_SIZE = %d, want 20", cfg.TelegramSendBatchSize)
+	}
+	if cfg.TelegramSendMaxAttempts != 8 {
+		t.Fatalf("default TELEGRAM_SEND_MAX_ATTEMPTS = %d, want 8", cfg.TelegramSendMaxAttempts)
+	}
 	if cfg.LLMEnabled() {
 		t.Fatal("LLM should be disabled when unset")
 	}

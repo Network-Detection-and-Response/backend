@@ -17,21 +17,24 @@ import (
 )
 
 type memLinkStore struct {
-	mu       sync.Mutex
-	tokens   map[string]domain.TelegramLinkToken // key = string(hash)
-	byID     map[uuid.UUID]string
-	links    map[uuid.UUID]domain.UserTelegramLink // by user_id
-	byTG     map[int64]uuid.UUID
-	settings map[uuid.UUID]domain.UserNotificationSettings
+	mu         sync.Mutex
+	tokens     map[string]domain.TelegramLinkToken // key = string(hash)
+	byID       map[uuid.UUID]string
+	links      map[uuid.UUID]domain.UserTelegramLink // by user_id
+	byTG       map[int64]uuid.UUID
+	settings   map[uuid.UUID]domain.UserNotificationSettings
+	deliveries map[uuid.UUID][]domain.TelegramNotificationDelivery // by user_id
+	cancelled  int64
 }
 
 func newMemLinkStore() *memLinkStore {
 	return &memLinkStore{
-		tokens:   map[string]domain.TelegramLinkToken{},
-		byID:     map[uuid.UUID]string{},
-		links:    map[uuid.UUID]domain.UserTelegramLink{},
-		byTG:     map[int64]uuid.UUID{},
-		settings: map[uuid.UUID]domain.UserNotificationSettings{},
+		tokens:     map[string]domain.TelegramLinkToken{},
+		byID:       map[uuid.UUID]string{},
+		links:      map[uuid.UUID]domain.UserTelegramLink{},
+		byTG:       map[int64]uuid.UUID{},
+		settings:   map[uuid.UUID]domain.UserNotificationSettings{},
+		deliveries: map[uuid.UUID][]domain.TelegramNotificationDelivery{},
 	}
 }
 
@@ -119,6 +122,22 @@ func (m *memLinkStore) UpsertUserNotificationSettings(ctx context.Context, setti
 	}
 	m.settings[settings.UserID] = settings
 	return settings, nil
+}
+
+func (m *memLinkStore) CancelPendingTelegramDeliveriesForUser(ctx context.Context, userID uuid.UUID) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	list := m.deliveries[userID]
+	for i := range list {
+		if domain.IsDeliveryCancelable(list[i].Status) {
+			list[i].Status = domain.DeliveryStatusCancelled
+			n++
+		}
+	}
+	m.deliveries[userID] = list
+	m.cancelled += n
+	return n, nil
 }
 
 func (m *memLinkStore) WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
@@ -486,5 +505,80 @@ func TestNotificationSettingsDefaultsAndUpdate(t *testing.T) {
 	}
 	if _, ok := store.settings[other]; ok {
 		t.Fatal("other user must not inherit persisted settings")
+	}
+}
+
+func TestDisableNotificationsCancelsPendingDeliveries(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+	other := uuid.New()
+
+	store.deliveries[userID] = []domain.TelegramNotificationDelivery{
+		{ID: uuid.New(), UserID: userID, Status: domain.DeliveryStatusPending},
+		{ID: uuid.New(), UserID: userID, Status: domain.DeliveryStatusSent},
+		{ID: uuid.New(), UserID: userID, Status: domain.DeliveryStatusRetry},
+	}
+	store.deliveries[other] = []domain.TelegramNotificationDelivery{
+		{ID: uuid.New(), UserID: other, Status: domain.DeliveryStatusPending},
+	}
+
+	if _, err := svc.UpdateNotificationSettings(context.Background(), userID, true, domain.SeverityHigh); err != nil {
+		t.Fatal(err)
+	}
+	if store.cancelled != 0 {
+		t.Fatal("enable must not cancel deliveries")
+	}
+
+	if _, err := svc.UpdateNotificationSettings(context.Background(), userID, false, domain.SeverityHigh); err != nil {
+		t.Fatal(err)
+	}
+	if store.cancelled != 2 {
+		t.Fatalf("expected 2 cancellations, got %d", store.cancelled)
+	}
+	for _, d := range store.deliveries[userID] {
+		switch d.Status {
+		case domain.DeliveryStatusCancelled, domain.DeliveryStatusSent:
+		default:
+			t.Fatalf("unexpected status after disable: %s", d.Status)
+		}
+	}
+	if store.deliveries[other][0].Status != domain.DeliveryStatusPending {
+		t.Fatal("other user deliveries must stay pending")
+	}
+}
+
+func TestUnlinkCancelsPendingDeliveries(t *testing.T) {
+	store := newMemLinkStore()
+	svc := newTestService(t, store)
+	userID := uuid.New()
+
+	raw := "cancel-unlink-token-llllllllllllllllllll"
+	svc.NewToken = func() (string, []byte, error) {
+		return raw, appauth.HashSessionToken(raw), nil
+	}
+	if _, err := svc.CreateLinkToken(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConsumeTelegramLinkToken(context.Background(), raw, 77, 78); err != nil {
+		t.Fatal(err)
+	}
+	store.deliveries[userID] = []domain.TelegramNotificationDelivery{
+		{ID: uuid.New(), UserID: userID, Status: domain.DeliveryStatusPending},
+		{ID: uuid.New(), UserID: userID, Status: domain.DeliveryStatusSent},
+	}
+
+	if err := svc.Unlink(context.Background(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if store.cancelled != 1 {
+		t.Fatalf("unlink should cancel pending only, got %d", store.cancelled)
+	}
+	statuses := map[string]int{}
+	for _, d := range store.deliveries[userID] {
+		statuses[d.Status]++
+	}
+	if statuses[domain.DeliveryStatusCancelled] != 1 || statuses[domain.DeliveryStatusSent] != 1 {
+		t.Fatalf("unexpected statuses after unlink: %v", statuses)
 	}
 }

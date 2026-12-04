@@ -24,6 +24,8 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
+	"github.com/Network-Detection-and-Response/backend/internal/service/telegramfanout"
+	"github.com/Network-Detection-and-Response/backend/internal/service/telegramsend"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	tgbot "github.com/Network-Detection-and-Response/backend/internal/telegram"
 )
@@ -46,10 +48,16 @@ func main() {
 		"telegram_ops_notify_enabled", cfg.TelegramEnabled(),
 		"telegram_feature_enabled", cfg.TelegramFeatureEnabled,
 		"telegram_bot_polling_enabled", cfg.TelegramBotPollingEnabled(),
+		"telegram_fanout_enabled", cfg.TelegramFanoutEnabled,
+		"telegram_send_enabled", cfg.TelegramSendEnabled,
 		"telegram_bot_url_set", cfg.TelegramBotURL != "",
 		"telegram_bot_username_set", cfg.TelegramBotUsername != "",
 		"telegram_link_token_ttl", cfg.TelegramLinkTokenTTL.String(),
 		"telegram_polling_timeout", cfg.TelegramPollingTimeout.String(),
+		"telegram_fanout_poll_interval", cfg.TelegramFanoutPollInterval.String(),
+		"telegram_fanout_batch_size", cfg.TelegramFanoutBatchSize,
+		"telegram_send_poll_interval", cfg.TelegramSendPollInterval.String(),
+		"telegram_send_batch_size", cfg.TelegramSendBatchSize,
 		"llm_enabled", cfg.LLMEnabled(),
 		"ml_enabled", cfg.MLConfigured(),
 		"ml_service_url_set", cfg.MLServiceURL != "",
@@ -152,6 +160,7 @@ func main() {
 	telegramSvc := telegramsvc.NewService(store, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
 
 	var botPoller *tgbot.Poller
+	var botAPI *tgbot.API
 	switch {
 	case cfg.TelegramFeatureEnabled && strings.TrimSpace(cfg.TelegramBotToken) == "":
 		log.Warn("telegram_bot_polling_skipped",
@@ -162,7 +171,7 @@ func main() {
 		if httpTimeout < cfg.TelegramHTTPTimeout {
 			httpTimeout = cfg.TelegramHTTPTimeout
 		}
-		botAPI := tgbot.NewAPI(cfg.TelegramAPIBaseURL, cfg.TelegramBotToken, httpTimeout)
+		botAPI = tgbot.NewAPI(cfg.TelegramAPIBaseURL, cfg.TelegramBotToken, httpTimeout)
 		botHandler := tgbot.NewHandler(telegramSvc, botAPI, log, cfg.TelegramBotUsername)
 		botPoller = tgbot.NewPoller(botAPI, botHandler, log, tgbot.PollerConfig{
 			LongPollWait: cfg.TelegramPollingTimeout,
@@ -174,6 +183,37 @@ func main() {
 			"reason", "TELEGRAM_ENABLED=false or unset",
 		)
 	}
+
+	fanoutWorker := telegramfanout.NewWorker(store, log, telegramfanout.Config{
+		Enabled:      cfg.TelegramFanoutEnabled,
+		PollInterval: cfg.TelegramFanoutPollInterval,
+		BatchSize:    cfg.TelegramFanoutBatchSize,
+	})
+	fanoutWorker.Start(context.Background())
+
+	// Personal send reuses the bot API client when polling is on; otherwise builds one if token is set.
+	var sendAPI *tgbot.API
+	switch {
+	case botAPI != nil:
+		sendAPI = botAPI
+	case cfg.TelegramSendEnabled && strings.TrimSpace(cfg.TelegramBotToken) != "":
+		sendAPI = tgbot.NewAPI(cfg.TelegramAPIBaseURL, cfg.TelegramBotToken, cfg.TelegramHTTPTimeout)
+	case cfg.TelegramSendEnabled:
+		log.Warn("telegram_send_skipped",
+			"reason", "TELEGRAM_SEND_ENABLED=true but TELEGRAM_BOT_TOKEN is empty",
+		)
+	}
+	sendWorker := telegramsend.NewWorker(store, sendAPI, log, telegramsend.Config{
+		Enabled:        cfg.TelegramSendEnabled && sendAPI != nil,
+		PollInterval:   cfg.TelegramSendPollInterval,
+		BatchSize:      cfg.TelegramSendBatchSize,
+		StaleLockAfter: cfg.TelegramSendStaleLock,
+		MaxAttempts:    cfg.TelegramSendMaxAttempts,
+		RetryMaxAge:    cfg.TelegramSendRetryMaxAge,
+		RetryBaseDelay: cfg.TelegramSendRetryBase,
+		HTTPTimeout:    cfg.TelegramHTTPTimeout,
+	})
+	sendWorker.Start(context.Background())
 
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Config:          cfg,
@@ -231,5 +271,14 @@ func main() {
 		botPoller.Shutdown(pollCtx)
 		pollCancel()
 	}
+
+	fanoutCtx, fanoutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	fanoutWorker.Shutdown(fanoutCtx)
+	fanoutCancel()
+
+	sendCtx, sendCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	sendWorker.Shutdown(sendCtx)
+	sendCancel()
+
 	log.Info("shutdown_complete")
 }

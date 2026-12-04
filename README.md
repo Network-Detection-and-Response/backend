@@ -197,7 +197,11 @@ curl -s "http://localhost:8080/api/v1/stats/timeseries?period=1h"
 
 **Настройки персональных уведомлений (этап 3.1):** `GET|PUT /api/v1/telegram/notification-settings` (session; PUT + CSRF). Defaults: `telegram_enabled=true`, `min_severity=HIGH`.
 
-**Outbox (этап 3.2):** при создании нового инцидента (не `FALSE_POSITIVE`) в той же TX пишется `incident_notification_outbox` (`incident.created`). Partial UNIQUE на `incidents.flow_id`. Fan-out/send — следующие подэтапы. Legacy ops-notifier по-прежнему in-memory.
+**Outbox (этап 3.2):** при создании нового инцидента (не `FALSE_POSITIVE`) в той же TX пишется `incident_notification_outbox` (`incident.created`). Partial UNIQUE на `incidents.flow_id`.
+
+**Fan-out (этап 3.3):** worker (`TELEGRAM_FANOUT_ENABLED`, default `false`) читает outbox через `FOR UPDATE SKIP LOCKED` и создаёт `telegram_notification_deliveries` (без `sendMessage`). Disable/unlink отменяет pending/retry доставки.
+
+**Personal send (этап 3.4):** worker (`TELEGRAM_SEND_ENABLED`, default `false`) claim'ит `pending|retry`, повторно проверяет link/settings (`DeliverySendAllowed`), вызывает `sendMessage`, обрабатывает 429/5xx/403. При 403 помечает привязку `delivery_blocked_at` (не удаляет). Перед live-включением убедитесь, что нет неожиданных pending deliveries. Legacy ops-notifier по-прежнему независим.
 
 **Bot long polling (Этап 2):** при `TELEGRAM_ENABLED=true` и непустом `TELEGRAM_BOT_TOKEN` Backend запускает один `getUpdates` loop (`TELEGRAM_POLLING_TIMEOUT`). Команды: `/start TOKEN`, `/help`, `/status`, `/unlink confirm`. Включайте polling только на одной реплике. Токен бота не логируется.
 

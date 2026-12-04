@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	maxAPIBodyBytes     = 1 << 20 // 1 MiB
-	defaultHTTPTimeout  = 40 * time.Second
-	maxSendTextRunes    = 4000
+	maxAPIBodyBytes    = 1 << 20 // 1 MiB
+	defaultHTTPTimeout = 40 * time.Second
+	maxSendTextRunes   = 4000
 )
 
 // API talks to Telegram Bot API. The bot token is never included in error strings or logs by this type.
@@ -58,11 +58,17 @@ func (a *API) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]U
 	return updates, err
 }
 
-// SendMessage delivers text to an arbitrary chat. chatID comes from Telegram Update, never from user-typed IDs.
+// SendMessage delivers text to an arbitrary chat. chatID comes from Telegram Update / stored link.
 func (a *API) SendMessage(ctx context.Context, chatID int64, text string) error {
+	_, err := a.SendMessageResult(ctx, chatID, text)
+	return err
+}
+
+// SendMessageResult delivers text and returns Telegram message_id on success.
+func (a *API) SendMessageResult(ctx context.Context, chatID int64, text string) (int64, error) {
 	text = strings.TrimSpace(text)
 	if chatID == 0 || text == "" {
-		return fmt.Errorf("telegram send: missing chat or text")
+		return 0, &APIError{Code: 400, Description: "missing chat or text", Permanent: true}
 	}
 	if runes := []rune(text); len(runes) > maxSendTextRunes {
 		text = string(runes[:maxSendTextRunes])
@@ -70,11 +76,18 @@ func (a *API) SendMessage(ctx context.Context, chatID int64, text string) error 
 	body, err := json.Marshal(map[string]any{
 		"chat_id": chatID,
 		"text":    text,
+		// No parse_mode: plain text avoids injection / broken entities.
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return a.postJSON(ctx, "sendMessage", body, nil)
+	var result struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := a.postJSON(ctx, "sendMessage", body, &result); err != nil {
+		return 0, err
+	}
+	return result.MessageID, nil
 }
 
 func (a *API) get(ctx context.Context, method string, query url.Values, dest any) error {
@@ -119,7 +132,7 @@ func (a *API) do(req *http.Request, dest any) error {
 	var envelope apiResponse
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("telegram http %d", resp.StatusCode)
+			return classifyAPIFailure(0, resp.StatusCode, "", 0)
 		}
 		return fmt.Errorf("telegram decode response")
 	}
@@ -128,8 +141,11 @@ func (a *API) do(req *http.Request, dest any) error {
 		if code == 0 {
 			code = resp.StatusCode
 		}
-		// Description may contain request hints but must never include our token (Telegram does not echo it).
-		return fmt.Errorf("telegram api error %d", code)
+		retryAfter := 0
+		if envelope.Parameters != nil && envelope.Parameters.RetryAfter > 0 {
+			retryAfter = envelope.Parameters.RetryAfter
+		}
+		return classifyAPIFailure(code, resp.StatusCode, envelope.Description, retryAfter)
 	}
 	if dest == nil || len(envelope.Result) == 0 || string(envelope.Result) == "null" {
 		return nil

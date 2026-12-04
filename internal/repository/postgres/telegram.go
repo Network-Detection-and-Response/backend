@@ -44,13 +44,15 @@ RETURNING id, user_id, token_hash, expires_at, used_at, created_at`
 // GetTelegramLinkByUserID returns the active link for a user, or pgx.ErrNoRows.
 func (s *Store) GetTelegramLinkByUserID(ctx context.Context, userID uuid.UUID) (domain.UserTelegramLink, error) {
 	const q = `
-SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at
+SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at,
+       delivery_blocked_at, unreachable_reason
 FROM user_telegram_links
 WHERE user_id = $1`
 	var out domain.UserTelegramLink
 	err := s.pool.QueryRow(ctx, q, userID).Scan(
 		&out.ID, &out.UserID, &out.TelegramUserID, &out.TelegramChatID,
 		&out.LinkedAt, &out.CreatedAt, &out.UpdatedAt,
+		&out.DeliveryBlockedAt, &out.UnreachableReason,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.UserTelegramLink{}, pgx.ErrNoRows
@@ -71,13 +73,15 @@ func (s *Store) DeleteTelegramLinkByUserID(ctx context.Context, userID uuid.UUID
 // GetTelegramLinkByTelegramUserID returns the link for a Telegram user ID, or pgx.ErrNoRows.
 func (s *Store) GetTelegramLinkByTelegramUserID(ctx context.Context, telegramUserID int64) (domain.UserTelegramLink, error) {
 	const q = `
-SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at
+SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at,
+       delivery_blocked_at, unreachable_reason
 FROM user_telegram_links
 WHERE telegram_user_id = $1`
 	var out domain.UserTelegramLink
 	err := s.pool.QueryRow(ctx, q, telegramUserID).Scan(
 		&out.ID, &out.UserID, &out.TelegramUserID, &out.TelegramChatID,
 		&out.LinkedAt, &out.CreatedAt, &out.UpdatedAt,
+		&out.DeliveryBlockedAt, &out.UnreachableReason,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.UserTelegramLink{}, pgx.ErrNoRows
@@ -134,12 +138,14 @@ func ConsumeTelegramLinkTokenTx(
 
 	var existing domain.UserTelegramLink
 	err = tx.QueryRow(ctx, `
-SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at
+SELECT id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at,
+       delivery_blocked_at, unreachable_reason
 FROM user_telegram_links
 WHERE user_id = $1
 FOR UPDATE`, tok.UserID).Scan(
 		&existing.ID, &existing.UserID, &existing.TelegramUserID, &existing.TelegramChatID,
 		&existing.LinkedAt, &existing.CreatedAt, &existing.UpdatedAt,
+		&existing.DeliveryBlockedAt, &existing.UnreachableReason,
 	)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -150,16 +156,21 @@ FOR UPDATE`, tok.UserID).Scan(
 		if existing.TelegramUserID != telegramUserID {
 			return domain.UserTelegramLink{}, ErrUserAlreadyLinked
 		}
-		// Same Telegram account: refresh chat id and mark token used.
+		// Same Telegram account: refresh chat id, clear unreachable, mark token used.
 		const upd = `
 UPDATE user_telegram_links
-SET telegram_chat_id = $2, updated_at = $3
+SET telegram_chat_id = $2,
+    updated_at = $3,
+    delivery_blocked_at = NULL,
+    unreachable_reason = NULL
 WHERE user_id = $1
-RETURNING id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at`
+RETURNING id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at,
+          delivery_blocked_at, unreachable_reason`
 		var out domain.UserTelegramLink
 		if err := tx.QueryRow(ctx, upd, tok.UserID, telegramChatID, now).Scan(
 			&out.ID, &out.UserID, &out.TelegramUserID, &out.TelegramChatID,
 			&out.LinkedAt, &out.CreatedAt, &out.UpdatedAt,
+			&out.DeliveryBlockedAt, &out.UnreachableReason,
 		); err != nil {
 			return domain.UserTelegramLink{}, err
 		}
@@ -196,7 +207,8 @@ SELECT user_id FROM user_telegram_links WHERE telegram_user_id = $1 FOR UPDATE`,
 	const ins = `
 INSERT INTO user_telegram_links (id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at`
+RETURNING id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at, updated_at,
+          delivery_blocked_at, unreachable_reason`
 	var out domain.UserTelegramLink
 	err = tx.QueryRow(ctx, ins,
 		link.ID, link.UserID, link.TelegramUserID, link.TelegramChatID,
@@ -204,6 +216,7 @@ RETURNING id, user_id, telegram_user_id, telegram_chat_id, linked_at, created_at
 	).Scan(
 		&out.ID, &out.UserID, &out.TelegramUserID, &out.TelegramChatID,
 		&out.LinkedAt, &out.CreatedAt, &out.UpdatedAt,
+		&out.DeliveryBlockedAt, &out.UnreachableReason,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
