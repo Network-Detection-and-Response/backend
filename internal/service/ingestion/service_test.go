@@ -649,3 +649,83 @@ func TestServiceSkipsOutboxOnDuplicateFlow(t *testing.T) {
 			len(store.incidents), store.insertIncCalls, store.insertOutCalls)
 	}
 }
+
+func TestAggregateTopologySkipsUnspecifiedAddrs(t *testing.T) {
+	store := &mockStore{}
+	svc := NewService(store, Options{})
+	now := time.Now().UTC()
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
+		Flows: []domain.Flow{{
+			ID: uuid.New(), BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
+			SrcIP: netip.MustParseAddr("0.0.0.0"), DstIP: netip.MustParseAddr("10.0.0.1"),
+			Protocol: "UDP", TotalPackets: 1, TotalBytes: 40,
+		}},
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.flows) != 1 {
+		t.Fatalf("flow must still persist, got %d", len(store.flows))
+	}
+	if len(store.nodes) != 1 || store.nodes[0].ID != "ip:10.0.0.1" {
+		t.Fatalf("nodes=%v", store.nodes)
+	}
+	if len(store.edges) != 0 {
+		t.Fatalf("edge requires both usable endpoints, got %d", len(store.edges))
+	}
+}
+
+func TestAggregateTopologyManyFlowsSameIPs(t *testing.T) {
+	store := &mockStore{}
+	svc := NewService(store, Options{})
+	now := time.Now().UTC()
+	flows := make([]domain.Flow, 0, 50)
+	src := netip.MustParseAddr("10.20.0.1")
+	dst := netip.MustParseAddr("10.30.0.1")
+	for i := 0; i < 50; i++ {
+		flows = append(flows, domain.Flow{
+			ID: uuid.New(), BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
+			SrcIP: src, DstIP: dst, Protocol: "TCP", TotalPackets: 1, TotalBytes: 100,
+		})
+	}
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(), SensorID: "s1", ObservedAt: now, Flows: flows,
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.nodes) != 2 {
+		t.Fatalf("nodes=%d want 2 for repeated identical IPs", len(store.nodes))
+	}
+	if len(store.edges) != 1 {
+		t.Fatalf("edges=%d want 1 aggregated", len(store.edges))
+	}
+	if store.edges[0].TotalBytes != 5000 {
+		t.Fatalf("bytes=%d", store.edges[0].TotalBytes)
+	}
+}
+
+func TestAggregateTopologyManyUniqueIPs(t *testing.T) {
+	store := &mockStore{}
+	svc := NewService(store, Options{})
+	now := time.Now().UTC()
+	flows := make([]domain.Flow, 0, 100)
+	for i := 0; i < 100; i++ {
+		src := netip.AddrFrom4([4]byte{10, 20, byte(i / 256), byte(i % 256)})
+		dst := netip.AddrFrom4([4]byte{10, 30, byte(i / 256), byte(i % 256)})
+		flows = append(flows, domain.Flow{
+			ID: uuid.New(), BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
+			SrcIP: src, DstIP: dst, Protocol: "TCP", TotalPackets: 1, TotalBytes: 64,
+		})
+	}
+	if err := svc.ProcessBatch(context.Background(), BatchJob{
+		BatchID: uuid.New(), SensorID: "s1", ObservedAt: now, Flows: flows,
+	}); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+	if len(store.nodes) != 200 {
+		t.Fatalf("nodes=%d want 200 unique endpoints", len(store.nodes))
+	}
+	if len(store.edges) != 100 {
+		t.Fatalf("edges=%d want 100", len(store.edges))
+	}
+}

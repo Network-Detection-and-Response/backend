@@ -2,6 +2,7 @@ package topology_test
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -18,8 +19,55 @@ type memTopo struct {
 	pairs []postgres.AttackEndpointPair
 }
 
-func (m *memTopo) TopologySnapshot(ctx context.Context, attackSince time.Time) ([]domain.Node, []domain.Edge, []postgres.AttackEndpointPair, error) {
-	return m.nodes, m.edges, m.pairs, nil
+func (m *memTopo) TopologySnapshot(ctx context.Context, q postgres.TopologyQuery) (postgres.TopologySnapshotResult, error) {
+	nodes := make([]domain.Node, 0, len(m.nodes))
+	for _, n := range m.nodes {
+		if q.ActiveSince != nil && n.LastSeen.Before(q.ActiveSince.UTC()) {
+			continue
+		}
+		nodes = append(nodes, n)
+	}
+	matched := len(nodes)
+	truncated := false
+	reason := ""
+	if q.MaxNodes > 0 && len(nodes) > q.MaxNodes {
+		truncated = true
+		reason = fmt.Sprintf("max_nodes: matched %d, returning %d", matched, q.MaxNodes)
+		nodes = nodes[:q.MaxNodes]
+	}
+	idSet := map[string]struct{}{}
+	for _, n := range nodes {
+		idSet[n.ID] = struct{}{}
+	}
+	edges := make([]domain.Edge, 0, len(m.edges))
+	matchedEdges := 0
+	for _, e := range m.edges {
+		if q.ActiveSince != nil && e.LastSeen.Before(q.ActiveSince.UTC()) {
+			continue
+		}
+		matchedEdges++
+		if _, ok := idSet[e.SourceNodeID]; !ok {
+			continue
+		}
+		if _, ok := idSet[e.TargetNodeID]; !ok {
+			continue
+		}
+		edges = append(edges, e)
+	}
+	if q.MaxEdges > 0 && len(edges) > q.MaxEdges {
+		truncated = true
+		edges = edges[:q.MaxEdges]
+	}
+	return postgres.TopologySnapshotResult{
+		Nodes: nodes, Edges: edges, Pairs: m.pairs,
+		TotalNodes: len(m.nodes), TotalEdges: len(m.edges),
+		MatchedNodes: matched, MatchedEdges: matchedEdges,
+		Truncated: truncated, LimitReason: reason,
+	}, nil
+}
+
+func defaultLimits() topology.Limits {
+	return topology.Limits{MaxNodes: 500, MaxEdges: 1500, DefaultWindow: 15 * time.Minute}
 }
 
 func TestTopologyMarksCompromisedAndUnderAttack(t *testing.T) {
@@ -27,22 +75,23 @@ func TestTopologyMarksCompromisedAndUnderAttack(t *testing.T) {
 	srcID := domain.MakeNodeID(&srcMAC, netip.MustParseAddr("192.168.1.50"))
 	dstID := domain.MakeNodeID(nil, netip.MustParseAddr("10.0.0.5"))
 	edgeID := uuid.New()
+	now := time.Now().UTC()
 
 	store := &memTopo{
 		nodes: []domain.Node{
-			{ID: srcID, MACAddress: &srcMAC, IPAddress: netip.MustParseAddr("192.168.1.50"), DeviceType: "unknown", LastSeen: time.Now().UTC()},
-			{ID: dstID, IPAddress: netip.MustParseAddr("10.0.0.5"), DeviceType: "unknown", LastSeen: time.Now().UTC()},
+			{ID: srcID, MACAddress: &srcMAC, IPAddress: netip.MustParseAddr("192.168.1.50"), DeviceType: "unknown", LastSeen: now},
+			{ID: dstID, IPAddress: netip.MustParseAddr("10.0.0.5"), DeviceType: "unknown", LastSeen: now},
 		},
 		edges: []domain.Edge{
-			{ID: edgeID, SourceNodeID: srcID, TargetNodeID: dstID, Protocol: "TCP", TotalBytes: 35000, LastSeen: time.Now().UTC()},
+			{ID: edgeID, SourceNodeID: srcID, TargetNodeID: dstID, Protocol: "TCP", TotalBytes: 35000, LastSeen: now},
 		},
 		pairs: []postgres.AttackEndpointPair{{
 			SrcIP: netip.MustParseAddr("192.168.1.50"), SrcMAC: &srcMAC,
 			DstIP: netip.MustParseAddr("10.0.0.5"),
 		}},
 	}
-	svc := topology.NewService(store, 15*time.Minute)
-	g, err := svc.Get(context.Background())
+	svc := topology.NewService(store, 15*time.Minute, defaultLimits())
+	g, err := svc.Get(context.Background(), topology.Query{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +120,8 @@ func TestTopologyEmptyWithoutAttacks(t *testing.T) {
 		nodes: []domain.Node{{ID: "ip:1.1.1.1", IPAddress: netip.MustParseAddr("1.1.1.1"), LastSeen: time.Now().UTC()}},
 		edges: []domain.Edge{},
 	}
-	svc := topology.NewService(store, time.Minute)
-	g, err := svc.Get(context.Background())
+	svc := topology.NewService(store, time.Minute, defaultLimits())
+	g, err := svc.Get(context.Background(), topology.Query{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,5 +130,87 @@ func TestTopologyEmptyWithoutAttacks(t *testing.T) {
 	}
 	if g.Edges == nil {
 		t.Fatal("edges must be empty slice not nil for JSON")
+	}
+}
+
+func TestTopologyScaleScenarios(t *testing.T) {
+	sizes := []int{10, 100, 500, 1000, 6000}
+	for _, n := range sizes {
+		t.Run(fmt.Sprintf("nodes_%d", n), func(t *testing.T) {
+			now := time.Now().UTC()
+			nodes := make([]domain.Node, 0, n)
+			for i := 0; i < n; i++ {
+				// Spread across /16 to avoid invalid 10.x.y.z overflow in last octet.
+				a := byte((i / 256) % 256)
+				b := byte(i % 256)
+				ip := netip.AddrFrom4([4]byte{10, 40, a, b})
+				nodes = append(nodes, domain.Node{
+					ID: domain.MakeNodeID(nil, ip), IPAddress: ip, LastSeen: now,
+				})
+			}
+			store := &memTopo{nodes: nodes}
+			svc := topology.NewService(store, 15*time.Minute, topology.Limits{
+				MaxNodes: 500, MaxEdges: 1500, DefaultWindow: 15 * time.Minute,
+			})
+			g, err := svc.Get(context.Background(), topology.Query{Window: "all", MaxNodes: 500})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReturned := n
+			if wantReturned > 500 {
+				wantReturned = 500
+			}
+			if len(g.Nodes) != wantReturned {
+				t.Fatalf("returned=%d want=%d", len(g.Nodes), wantReturned)
+			}
+			if g.Meta.TotalNodes != n {
+				t.Fatalf("total=%d want=%d", g.Meta.TotalNodes, n)
+			}
+			if n > 500 && !g.Meta.Truncated {
+				t.Fatal("expected truncated for large graphs")
+			}
+			if n > 500 && g.Meta.LimitReason == "" {
+				t.Fatal("limit_reason required")
+			}
+		})
+	}
+}
+
+func TestTopologyIdempotentNodeIdentity(t *testing.T) {
+	now := time.Now().UTC()
+	ip := netip.MustParseAddr("10.1.1.1")
+	id := domain.MakeNodeID(nil, ip)
+	store := &memTopo{
+		nodes: []domain.Node{
+			{ID: id, IPAddress: ip, LastSeen: now},
+			{ID: id, IPAddress: ip, LastSeen: now}, // defensive duplicate
+		},
+	}
+	svc := topology.NewService(store, time.Minute, defaultLimits())
+	g, err := svc.Get(context.Background(), topology.Query{Window: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 1 {
+		t.Fatalf("dedupe failed: %d", len(g.Nodes))
+	}
+}
+
+func TestParseWindow(t *testing.T) {
+	d, all, err := topology.ParseWindow("1h", 15*time.Minute)
+	if err != nil || all || d != time.Hour {
+		t.Fatalf("1h => %v %v %v", d, all, err)
+	}
+	d, all, err = topology.ParseWindow("7d", 15*time.Minute)
+	if err != nil || all || d != 7*24*time.Hour {
+		t.Fatalf("7d => %v %v %v", d, all, err)
+	}
+	_, all, err = topology.ParseWindow("all", 15*time.Minute)
+	if err != nil || !all {
+		t.Fatalf("all => %v %v", all, err)
+	}
+	_, _, err = topology.ParseWindow("nope", 15*time.Minute)
+	if err == nil {
+		t.Fatal("expected error")
 	}
 }

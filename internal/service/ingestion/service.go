@@ -297,25 +297,38 @@ func aggregateTopology(job BatchJob) ([]domain.Node, []domain.Edge) {
 	edgeMap := make(map[edgeKey]domain.Edge)
 
 	for _, f := range job.Flows {
-		srcID := domain.MakeNodeID(f.SrcMAC, f.SrcIP)
-		dstID := domain.MakeNodeID(f.DstMAC, f.DstIP)
+		srcOK := usableTopologyAddr(f.SrcIP)
+		dstOK := usableTopologyAddr(f.DstIP)
+		if !srcOK && !dstOK {
+			continue
+		}
 
-		upsertNodeLocal(nodeMap, domain.Node{
-			ID:         srcID,
-			MACAddress: f.SrcMAC,
-			IPAddress:  f.SrcIP,
-			DeviceType: "unknown",
-			FirstSeen:  f.ObservedAt,
-			LastSeen:   f.ObservedAt,
-		})
-		upsertNodeLocal(nodeMap, domain.Node{
-			ID:         dstID,
-			MACAddress: f.DstMAC,
-			IPAddress:  f.DstIP,
-			DeviceType: "unknown",
-			FirstSeen:  f.ObservedAt,
-			LastSeen:   f.ObservedAt,
-		})
+		var srcID, dstID string
+		if srcOK {
+			srcID = domain.MakeNodeID(f.SrcMAC, f.SrcIP)
+			upsertNodeLocal(nodeMap, domain.Node{
+				ID:         srcID,
+				MACAddress: f.SrcMAC,
+				IPAddress:  f.SrcIP,
+				DeviceType: "unknown",
+				FirstSeen:  f.ObservedAt,
+				LastSeen:   f.ObservedAt,
+			})
+		}
+		if dstOK {
+			dstID = domain.MakeNodeID(f.DstMAC, f.DstIP)
+			upsertNodeLocal(nodeMap, domain.Node{
+				ID:         dstID,
+				MACAddress: f.DstMAC,
+				IPAddress:  f.DstIP,
+				DeviceType: "unknown",
+				FirstSeen:  f.ObservedAt,
+				LastSeen:   f.ObservedAt,
+			})
+		}
+		if !srcOK || !dstOK {
+			continue
+		}
 
 		k := edgeKey{src: srcID, dst: dstID, proto: f.Protocol}
 		if existing, ok := edgeMap[k]; ok {
@@ -365,4 +378,13 @@ func upsertNodeLocal(m map[string]domain.Node, n domain.Node) {
 		return
 	}
 	m[n.ID] = n
+}
+
+// usableTopologyAddr rejects addresses that must never become graph nodes.
+// Flows are still persisted; only node/edge upserts are skipped.
+func usableTopologyAddr(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.IsUnspecified() {
+		return false
+	}
+	return true
 }

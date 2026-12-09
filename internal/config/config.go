@@ -67,6 +67,19 @@ type Config struct {
 	AuthRateLimitRegister int
 	AuthRateLimitLogin    int
 	AuthRateLimitWindow   time.Duration
+	// Command plane / PCAP / Isolation
+	CommandDefaultTTL         time.Duration
+	CommandMaxTTL             time.Duration
+	PCAPStorageDir            string
+	PCAPMaxBytes              int64
+	PCAPRetention             time.Duration
+	IsolationEnforceEnabled   bool
+	IsolationProtectedTargets string // CSV of IPs/CIDRs
+	IsolationDefaultTTLSec    int
+	// Topology API bounds (display/query — does not delete stored nodes).
+	TopologyMaxNodes      int
+	TopologyMaxEdges      int
+	TopologyDefaultWindow time.Duration // 0 = all time
 }
 
 // Load reads configuration from environment variables.
@@ -131,6 +144,17 @@ func Load() (Config, error) {
 		AuthRateLimitRegister:      getInt("AUTH_RATE_LIMIT_REGISTER", 5),
 		AuthRateLimitLogin:         getInt("AUTH_RATE_LIMIT_LOGIN", 10),
 		AuthRateLimitWindow:        getDuration("AUTH_RATE_LIMIT_WINDOW", 15*time.Minute),
+		CommandDefaultTTL:          getDuration("COMMAND_DEFAULT_TTL", 5*time.Minute),
+		CommandMaxTTL:              getDuration("COMMAND_MAX_TTL", 30*time.Minute),
+		PCAPStorageDir:             strings.TrimSpace(os.Getenv("PCAP_STORAGE_DIR")), // empty → service default under OS temp / compose sets /var/lib/ndr/pcap
+		PCAPMaxBytes:               getInt64("PCAP_MAX_BYTES", 50<<20),
+		PCAPRetention:              getDuration("PCAP_RETENTION", 72*time.Hour),
+		IsolationEnforceEnabled:    getBool("ISOLATION_ENFORCE_ENABLED", false),
+		IsolationProtectedTargets:  strings.TrimSpace(os.Getenv("ISOLATION_PROTECTED_TARGETS")),
+		IsolationDefaultTTLSec:     getInt("ISOLATION_DEFAULT_TTL_SECONDS", 300),
+		TopologyMaxNodes:           getInt("TOPOLOGY_MAX_NODES", 500),
+		TopologyMaxEdges:           getInt("TOPOLOGY_MAX_EDGES", 1500),
+		TopologyDefaultWindow:      getDuration("TOPOLOGY_DEFAULT_WINDOW", 15*time.Minute),
 	}
 
 	// AUTH_COOKIE_SECURE defaults to true (production-safe). Local HTTP must set AUTH_COOKIE_SECURE=false explicitly.
@@ -289,6 +313,15 @@ func (c Config) validate() error {
 	}
 	if c.AuthRateLimitWindow <= 0 {
 		return fmt.Errorf("AUTH_RATE_LIMIT_WINDOW must be positive")
+	}
+	if c.TopologyMaxNodes <= 0 {
+		return fmt.Errorf("TOPOLOGY_MAX_NODES must be positive")
+	}
+	if c.TopologyMaxEdges <= 0 {
+		return fmt.Errorf("TOPOLOGY_MAX_EDGES must be positive")
+	}
+	if c.TopologyDefaultWindow < 0 {
+		return fmt.Errorf("TOPOLOGY_DEFAULT_WINDOW must be >= 0 (0 means all time)")
 	}
 	return nil
 }

@@ -10,8 +10,11 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
+	cmdsvc "github.com/Network-Detection-and-Response/backend/internal/service/commands"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
+	"github.com/Network-Detection-and-Response/backend/internal/service/isolationjobs"
+	"github.com/Network-Detection-and-Response/backend/internal/service/pcapjobs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
@@ -20,17 +23,20 @@ import (
 
 // Dependencies wired into the HTTP layer.
 type Dependencies struct {
-	Config          config.Config
-	Log             *slog.Logger
-	DB              handlers.DBPinger
-	FlowEnqueuer    handlers.FlowEnqueuer
-	FlowListService *flows.Service
-	IncidentService *incidents.Service
-	TopologyService *topology.Service
-	StatsService    *stats.Service
-	AuthService     *authsvc.Service
-	TelegramService *telegramsvc.Service
-	Realtime        *realtime.Hub
+	Config            config.Config
+	Log               *slog.Logger
+	DB                handlers.DBPinger
+	FlowEnqueuer      handlers.FlowEnqueuer
+	FlowListService   *flows.Service
+	IncidentService   *incidents.Service
+	TopologyService   *topology.Service
+	StatsService      *stats.Service
+	AuthService       *authsvc.Service
+	TelegramService   *telegramsvc.Service
+	CommandService    *cmdsvc.Service
+	PCAPService       *pcapjobs.Service
+	IsolationService  *isolationjobs.Service
+	Realtime          *realtime.Hub
 }
 
 // NewRouter builds the Gin engine with health, auth, flows, incidents, topology, stats and WebSocket.
@@ -40,8 +46,16 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	r.Use(gin.Recovery())
 	r.Use(requestLogger(deps.Log))
 	r.Use(middleware.CORS(deps.Config.CORSAllowedOrigins))
-	r.Use(middleware.LimitRequestBody(deps.Config.MaxBodyBytes))
+	pcapUploadMax := deps.Config.PCAPMaxBytes
+	if pcapUploadMax <= 0 {
+		pcapUploadMax = 50 << 20
+	}
+	// PCAP multipart uploads need a larger body cap than JSON APIs.
+	r.Use(middleware.LimitRequestBodyWithPCAP(deps.Config.MaxBodyBytes, pcapUploadMax+1<<20))
 	r.MaxMultipartMemory = deps.Config.MaxBodyBytes
+	if deps.PCAPService != nil && pcapUploadMax > r.MaxMultipartMemory {
+		r.MaxMultipartMemory = pcapUploadMax
+	}
 
 	health := &handlers.Health{DB: deps.DB}
 	r.GET("/healthz", health.Healthz)
@@ -75,8 +89,19 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	}
 	v1 := r.Group("/api/v1")
 	{
-		// Sensor ingest: API key only — never require a user session cookie.
-		v1.POST("/flows", middleware.SensorAPIKey(deps.Config.SensorAPIKey), flowHandlers.AcceptBatch)
+		// Sensor ingest + command plane: API key only — never require a user session cookie.
+		sensorKey := middleware.SensorAPIKey(deps.Config.SensorAPIKey)
+		v1.POST("/flows", sensorKey, flowHandlers.AcceptBatch)
+		if deps.CommandService != nil {
+			sc := &handlers.SensorCommands{Service: deps.CommandService}
+			v1.GET("/sensor/commands", sensorKey, sc.Poll)
+			v1.POST("/sensor/commands/:id/ack", sensorKey, sc.Ack)
+			v1.POST("/sensor/commands/:id/result", sensorKey, sc.Result)
+		}
+		if deps.PCAPService != nil {
+			pcapH := &handlers.PCAP{Service: deps.PCAPService}
+			v1.POST("/sensor/pcap/:command_id/upload", sensorKey, pcapH.Upload)
+		}
 
 		if deps.AuthService != nil {
 			authHandlers := &handlers.Auth{
@@ -146,6 +171,26 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			secured.DELETE("/telegram/link", csrf, tg.DeleteLink)
 			secured.GET("/telegram/notification-settings", tg.GetNotificationSettings)
 			secured.PUT("/telegram/notification-settings", csrf, tg.UpdateNotificationSettings)
+		}
+		if deps.CommandService != nil {
+			cmdH := &handlers.Commands{Service: deps.CommandService}
+			secured.POST("/commands", csrf, cmdH.Create)
+			secured.GET("/commands/:id", cmdH.Get)
+			secured.POST("/commands/:id/cancel", csrf, cmdH.Cancel)
+		}
+		if deps.PCAPService != nil {
+			pcapH := &handlers.PCAP{Service: deps.PCAPService}
+			secured.POST("/pcap/requests", csrf, pcapH.Request)
+			secured.GET("/pcap/artifacts/:id", pcapH.GetArtifact)
+			secured.GET("/pcap/artifacts/:id/download", pcapH.Download)
+			secured.GET("/pcap/by-command/:command_id", pcapH.GetByCommand)
+		}
+		if deps.IsolationService != nil {
+			isoH := &handlers.Isolation{Service: deps.IsolationService}
+			secured.GET("/isolation/capabilities", isoH.Capabilities)
+			secured.POST("/isolation/actions", csrf, isoH.Request)
+			secured.GET("/isolation/actions/:id", isoH.Get)
+			secured.POST("/isolation/actions/:id/cancel", csrf, isoH.Cancel)
 		}
 	}
 

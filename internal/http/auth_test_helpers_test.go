@@ -107,6 +107,9 @@ func testAuthConfig() config.Config {
 		AuthRateLimitLogin:    50,
 		AuthRateLimitWindow:   time.Minute,
 		AttackWindow:          15 * time.Minute,
+		TopologyMaxNodes:      500,
+		TopologyMaxEdges:      1500,
+		TopologyDefaultWindow: 15 * time.Minute,
 	}
 }
 

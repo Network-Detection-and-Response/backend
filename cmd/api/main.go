@@ -19,9 +19,12 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
+	cmdsvc "github.com/Network-Detection-and-Response/backend/internal/service/commands"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
+	"github.com/Network-Detection-and-Response/backend/internal/service/isolationjobs"
+	"github.com/Network-Detection-and-Response/backend/internal/service/pcapjobs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/telegramfanout"
@@ -153,11 +156,45 @@ func main() {
 	)
 
 	incidentSvc := incidents.NewService(store)
-	topologySvc := topology.NewService(store, cfg.AttackWindow)
+	topologySvc := topology.NewService(store, cfg.AttackWindow, topology.Limits{
+		MaxNodes:      cfg.TopologyMaxNodes,
+		MaxEdges:      cfg.TopologyMaxEdges,
+		DefaultWindow: cfg.TopologyDefaultWindow,
+	})
 	statsSvc := stats.NewService(store)
 	flowListSvc := flows.NewService(store)
 	authSvc := authsvc.NewService(store, cfg.SessionTTL)
 	telegramSvc := telegramsvc.NewService(store, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
+
+	commandSvc := cmdsvc.New(store, cmdsvc.Config{
+		DefaultTTL: cfg.CommandDefaultTTL,
+		MaxTTL:     cfg.CommandMaxTTL,
+	})
+	pcapSvc, err := pcapjobs.New(commandSvc, store, pcapjobs.Config{
+		StorageDir: cfg.PCAPStorageDir,
+		MaxBytes:   cfg.PCAPMaxBytes,
+		Retention:  cfg.PCAPRetention,
+	})
+	if err != nil {
+		log.Error("pcap_service_init_failed", "error", err.Error())
+		os.Exit(1)
+	}
+	protIPs, protCIDRs, err := isolationjobs.ParseProtectedNetworks(cfg.IsolationProtectedTargets)
+	if err != nil {
+		log.Error("isolation_protected_targets_invalid", "error", err.Error())
+		os.Exit(1)
+	}
+	isolationSvc := isolationjobs.New(commandSvc, store, isolationjobs.Config{
+		EnforceEnabled: cfg.IsolationEnforceEnabled,
+		ProtectedIPs:   protIPs,
+		ProtectedCIDRs: protCIDRs,
+		DefaultTTL:     cfg.IsolationDefaultTTLSec,
+	})
+	log.Info("command_plane_ready",
+		"pcap_storage_dir", pcapSvc.StorageDir(),
+		"pcap_max_bytes", pcapSvc.MaxBytes(),
+		"isolation_enforce_enabled", isolationSvc.EnforceEnabled(),
+	)
 
 	var botPoller *tgbot.Poller
 	var botAPI *tgbot.API
@@ -216,17 +253,20 @@ func main() {
 	sendWorker.Start(context.Background())
 
 	router := httpapi.NewRouter(httpapi.Dependencies{
-		Config:          cfg,
-		Log:             log,
-		DB:              pool,
-		FlowEnqueuer:    queue,
-		FlowListService: flowListSvc,
-		IncidentService: incidentSvc,
-		TopologyService: topologySvc,
-		StatsService:    statsSvc,
-		AuthService:     authSvc,
-		TelegramService: telegramSvc,
-		Realtime:        hub,
+		Config:           cfg,
+		Log:              log,
+		DB:               pool,
+		FlowEnqueuer:     queue,
+		FlowListService:  flowListSvc,
+		IncidentService:  incidentSvc,
+		TopologyService:  topologySvc,
+		StatsService:     statsSvc,
+		AuthService:      authSvc,
+		TelegramService:  telegramSvc,
+		CommandService:   commandSvc,
+		PCAPService:      pcapSvc,
+		IsolationService: isolationSvc,
+		Realtime:         hub,
 	})
 
 	srv := &http.Server{

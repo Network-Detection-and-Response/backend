@@ -67,7 +67,11 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 		FlowEnqueuer:    &memQueue{},
 		FlowListService: flows.NewService(baselineFlowStore{}),
 		IncidentService: incidents.NewService(incStore),
-		TopologyService: topology.NewService(&topoStore{}, cfg.AttackWindow),
+		TopologyService: topology.NewService(&topoStore{}, cfg.AttackWindow, topology.Limits{
+			MaxNodes:      cfg.TopologyMaxNodes,
+			MaxEdges:      cfg.TopologyMaxEdges,
+			DefaultWindow: cfg.TopologyDefaultWindow,
+		}),
 		StatsService:    stats.NewService(&statsStore{}),
 		AuthService:     authSvc,
 		TelegramService: tgSvc,
