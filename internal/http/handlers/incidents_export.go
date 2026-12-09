@@ -39,6 +39,7 @@ func (h *Incidents) ExportCSV(c *gin.Context) {
 	result, err := h.Service.Export(c.Request.Context(), incidents.ListQuery{
 		Severity: c.Query("severity"),
 		Status:   c.Query("status"),
+		Window:   c.Query("window"),
 		Since:    c.Query("since"),
 		Until:    c.Query("until"),
 	})

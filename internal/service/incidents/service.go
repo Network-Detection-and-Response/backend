@@ -8,6 +8,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/Network-Detection-and-Response/backend/internal/timewindow"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -28,10 +29,19 @@ type Store interface {
 // Service implements incident read/update use cases.
 type Service struct {
 	store Store
+	now   func() time.Time
 }
 
 func NewService(store Store) *Service {
-	return &Service{store: store}
+	return &Service{store: store, now: time.Now}
+}
+
+// NewServiceWithClock is used by tests that need a fixed UTC clock for window filters.
+func NewServiceWithClock(store Store, now func() time.Time) *Service {
+	if now == nil {
+		now = time.Now
+	}
+	return &Service{store: store, now: now}
 }
 
 // ListQuery is a validated list request.
@@ -40,8 +50,10 @@ type ListQuery struct {
 	PageSize int
 	Severity string
 	Status   string
-	Since    string
-	Until    string
+	// Window is a named range: 15m|1h|6h|24h|7d|all. Empty keeps legacy since/until behavior.
+	Window string
+	Since  string
+	Until  string
 }
 
 // ListResult is a paginated page.
@@ -86,7 +98,18 @@ func (s *Service) buildFilter(q ListQuery) (postgres.IncidentListFilter, int, in
 		st := q.Status
 		f.Status = &st
 	}
-	if q.Since != "" {
+	if q.Window != "" {
+		dur, all, err := timewindow.Parse(q.Window, 0)
+		if err != nil {
+			return f, 0, 0, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+		if !all {
+			now := s.now().UTC()
+			since := now.Add(-dur)
+			f.Since = &since
+		}
+		// Named window owns the lower bound; ignore absolute since when window is set.
+	} else if q.Since != "" {
 		t, err := time.Parse(time.RFC3339, q.Since)
 		if err != nil {
 			return f, 0, 0, fmt.Errorf("%w: since must be RFC3339", ErrValidation)

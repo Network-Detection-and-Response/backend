@@ -74,6 +74,7 @@ func (h *Incidents) List(c *gin.Context) {
 		PageSize: pageSize,
 		Severity: c.Query("severity"),
 		Status:   c.Query("status"),
+		Window:   c.Query("window"),
 		Since:    c.Query("since"),
 		Until:    c.Query("until"),
 	})

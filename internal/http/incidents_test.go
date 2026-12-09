@@ -32,6 +32,13 @@ func (m *incidentMem) ListIncidents(ctx context.Context, f postgres.IncidentList
 		if f.Status != nil && inc.Status != *f.Status {
 			continue
 		}
+		created := inc.CreatedAt.UTC()
+		if f.Since != nil && created.Before(f.Since.UTC()) {
+			continue
+		}
+		if f.Until != nil && created.After(f.Until.UTC()) {
+			continue
+		}
 		out = append(out, inc)
 	}
 	return out, int64(len(out)), nil
@@ -215,5 +222,63 @@ func TestIncidentsExportCSVValidation(t *testing.T) {
 	// Must be JSON error envelope, not an empty CSV download.
 	if !bytes.Contains(w.Body.Bytes(), []byte(`"error"`)) {
 		t.Fatalf("expected JSON error, got %s", w.Body.String())
+	}
+}
+
+func TestIncidentsListWindowFilter(t *testing.T) {
+	now := time.Now().UTC()
+	freshID := uuid.New()
+	staleID := uuid.New()
+	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
+		freshID: {
+			ID: freshID, CreatedAt: now.Add(-5 * time.Minute),
+			SrcIP: netip.MustParseAddr("10.0.0.1"), DstIP: netip.MustParseAddr("10.0.0.2"),
+			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
+			MLConfidence: 0.9, AgentVerdict: "v", RecommendedAction: "a",
+		},
+		staleID: {
+			ID: staleID, CreatedAt: now.Add(-3 * time.Hour),
+			SrcIP: netip.MustParseAddr("10.0.0.3"), DstIP: netip.MustParseAddr("10.0.0.4"),
+			AttackClass: domain.AttackPortScan, Severity: domain.SeverityLow, Status: domain.StatusOpen,
+			MLConfidence: 0.5, AgentVerdict: "v", RecommendedAction: "a",
+		},
+	}}
+	r, authSvc := incidentsRouter(t, store)
+	token := registerSession(t, authSvc)
+
+	listTotal := func(t *testing.T, path string) int {
+		t.Helper()
+		req := withSessionCookie(httptest.NewRequest(http.MethodGet, path, nil), token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		data := body["data"].(map[string]any)
+		return int(data["total"].(float64))
+	}
+
+	if got := listTotal(t, "/api/v1/incidents?window=15m"); got != 1 {
+		t.Fatalf("15m total=%d", got)
+	}
+	if got := listTotal(t, "/api/v1/incidents?window=all"); got != 2 {
+		t.Fatalf("all total=%d", got)
+	}
+	if got := listTotal(t, "/api/v1/incidents"); got != 2 {
+		t.Fatalf("missing window total=%d", got)
+	}
+	if got := listTotal(t, "/api/v1/incidents?window=1h&severity=CRITICAL&status=OPEN"); got != 1 {
+		t.Fatalf("combined filters total=%d", got)
+	}
+
+	bad := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents?window=nope", nil), token)
+	badW := httptest.NewRecorder()
+	r.ServeHTTP(badW, bad)
+	if badW.Code != http.StatusBadRequest {
+		t.Fatalf("invalid window status=%d", badW.Code)
 	}
 }
