@@ -88,12 +88,20 @@ func TestIncidentsListPaginationValidation(t *testing.T) {
 
 func TestIncidentsListAndGetAndPatch(t *testing.T) {
 	id := uuid.New()
+	flowID := uuid.New()
 	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
 		id: {
-			ID: id, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
+			ID: id, FlowID: &flowID, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
 			SrcIP: netip.MustParseAddr("192.168.1.50"), DstIP: netip.MustParseAddr("10.0.0.5"),
 			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
 			MLConfidence: 0.9, AgentVerdict: "ddos", RecommendedAction: "check",
+			ContextSummary: json.RawMessage(`{"attack_class":"DDoS","attack_probability":0.9,"whitelist_matched":false}`),
+			Flow: &domain.IncidentFlow{
+				SensorID: "s1", Protocol: "TCP", SrcPort: 12345, DstPort: 80,
+				TotalPackets: 10, TotalBytes: 100, DurationMs: 50,
+				ObservedAt: time.Date(2026, 10, 9, 14, 29, 0, 0, time.UTC),
+				TCPFlags:   domain.TCPFlags{SYN: 1, ACK: 2, RST: 0},
+			},
 		},
 	}}
 	r, authSvc := incidentsRouter(t, store)
@@ -112,6 +120,15 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 	data := listBody["data"].(map[string]any)
 	if int(data["total"].(float64)) != 1 {
 		t.Fatalf("total=%v", data["total"])
+	}
+	items := data["items"].([]any)
+	item0 := items[0].(map[string]any)
+	if _, ok := item0["context_summary"]; !ok {
+		t.Fatalf("list missing context_summary: %#v", item0)
+	}
+	flowObj, ok := item0["flow"].(map[string]any)
+	if !ok || flowObj["protocol"] != "TCP" {
+		t.Fatalf("list missing flow: %#v", item0["flow"])
 	}
 
 	getReq := withSessionCookie(httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+id.String(), nil), token)

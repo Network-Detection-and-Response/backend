@@ -113,10 +113,10 @@ func TestFormatPersonalIncidentMessageRussian(t *testing.T) {
 	if !strings.Contains(text, "DDoS") || !strings.Contains(text, "CRITICAL") {
 		t.Fatalf("missing type/severity: %s", text)
 	}
-	if !strings.Contains(text, "Источник: 10.0.0.1") {
-		t.Fatalf("missing src: %s", text)
+	if !strings.Contains(text, "Маршрут: 10.0.0.1 → 10.0.0.2") && !strings.Contains(text, "Источник: 10.0.0.1") {
+		t.Fatalf("missing src/route: %s", text)
 	}
-	if !strings.Contains(text, "Уверенность ML: 87%") {
+	if !strings.Contains(text, "Уверенность модели в классе DDoS: 87%") {
 		t.Fatalf("missing confidence: %s", text)
 	}
 	if !strings.Contains(text, "Рекомендация: Ограничить источник") {

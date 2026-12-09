@@ -159,25 +159,14 @@ WHERE id = $1`, outboxID, domain.OutboxStatusFailed, msg, now)
 }
 
 func (s *Store) getIncidentByIDQuerier(ctx context.Context, q queryRower, id uuid.UUID) (domain.Incident, error) {
-	const sql = `
-SELECT id, flow_id, created_at, src_ip, src_mac::text, dst_ip, dst_mac::text,
-       attack_class, severity, status, ml_confidence,
-       agent_verdict, recommended_action, context_summary
-FROM incidents
-WHERE id = $1`
-
-	var inc domain.Incident
-	var srcMAC, dstMAC *string
-	err := q.QueryRow(ctx, sql, id).Scan(
-		&inc.ID, &inc.FlowID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
-		&inc.AttackClass, &inc.Severity, &inc.Status, &inc.MLConfidence,
-		&inc.AgentVerdict, &inc.RecommendedAction, &inc.ContextSummary,
-	)
+	sql := `SELECT ` + incidentSelectColumns + incidentFromJoin + `
+WHERE i.id = $1`
+	inc, err := scanIncidentRow(func(dest ...any) error {
+		return q.QueryRow(ctx, sql, id).Scan(dest...)
+	})
 	if err != nil {
 		return domain.Incident{}, err
 	}
-	inc.SrcMAC = srcMAC
-	inc.DstMAC = dstMAC
 	return inc, nil
 }
 

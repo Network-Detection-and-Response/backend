@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"time"
 
@@ -118,6 +117,7 @@ func (a *Agent) EvaluateFlow(flow domain.Flow, probabilities map[string]float64,
 }
 
 // ToIncident maps a verdict onto a domain.Incident ready for persistence.
+// Flow enrichment is attached in-memory for Telegram/API preview; it is not a DB column.
 func (v Verdict) ToIncident(flow domain.Flow) domain.Incident {
 	fid := flow.ID
 	return domain.Incident{
@@ -135,6 +135,18 @@ func (v Verdict) ToIncident(flow domain.Flow) domain.Incident {
 		AgentVerdict:      v.AgentVerdict,
 		RecommendedAction: v.RecommendedAction,
 		ContextSummary:    v.ContextSummary,
+		Flow: &domain.IncidentFlow{
+			SensorID:     flow.SensorID,
+			ObservedAt:   flow.ObservedAt,
+			CreatedAt:    flow.CreatedAt,
+			SrcPort:      flow.SrcPort,
+			DstPort:      flow.DstPort,
+			Protocol:     flow.Protocol,
+			DurationMs:   flow.DurationMs,
+			TotalPackets: flow.TotalPackets,
+			TotalBytes:   flow.TotalBytes,
+			TCPFlags:     flow.TCPFlags,
+		},
 	}
 }
 
@@ -216,8 +228,4 @@ func buildContextSummary(
 		return json.RawMessage(`{}`)
 	}
 	return b
-}
-
-func formatConfidence(v float64) string {
-	return fmt.Sprintf("%.2f", v)
 }

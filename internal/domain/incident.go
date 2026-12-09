@@ -33,6 +33,21 @@ const (
 	AttackUnknown    = "Unknown"
 )
 
+// IncidentFlow is optional enrichment from network_flows via LEFT JOIN.
+// Nil when flow_id is null or the flow row is missing.
+type IncidentFlow struct {
+	SensorID     string
+	ObservedAt   time.Time
+	CreatedAt    time.Time
+	SrcPort      int
+	DstPort      int
+	Protocol     string
+	DurationMs   int64
+	TotalPackets int64
+	TotalBytes   int64
+	TCPFlags     TCPFlags
+}
+
 // Incident is a stored security verdict linked to an optional flow.
 type Incident struct {
 	ID                uuid.UUID
@@ -49,6 +64,9 @@ type Incident struct {
 	AgentVerdict      string
 	RecommendedAction string
 	ContextSummary    json.RawMessage
+	// Flow is populated by repository reads when a matching network_flows row exists.
+	// It is not persisted on the incidents table.
+	Flow *IncidentFlow
 }
 
 // WhitelistSchedule is an exact-match maintenance/false-positive window.

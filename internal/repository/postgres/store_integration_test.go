@@ -261,6 +261,31 @@ func TestMigrationsAndRepositories(t *testing.T) {
 	if gotInc.AttackClass != domain.AttackPortScan {
 		t.Fatalf("unexpected incident: %+v", gotInc)
 	}
+	if gotInc.Flow == nil {
+		t.Fatal("expected LEFT JOIN flow enrichment on GetIncidentByID")
+	}
+	if gotInc.Flow.Protocol == "" || gotInc.Flow.SensorID == "" {
+		t.Fatalf("flow enrichment incomplete: %+v", gotInc.Flow)
+	}
+	listed, total, err := store.ListIncidents(ctx, postgres.IncidentListFilter{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListIncidents: %v", err)
+	}
+	if total < 1 || len(listed) < 1 {
+		t.Fatalf("list empty total=%d len=%d", total, len(listed))
+	}
+	var listedIncident bool
+	for _, row := range listed {
+		if row.ID == incID {
+			listedIncident = true
+			if row.Flow == nil {
+				t.Fatal("list must JOIN flow without N+1 separate queries")
+			}
+		}
+	}
+	if !listedIncident {
+		t.Fatal("inserted incident missing from list")
+	}
 
 	schedID := uuid.New()
 	src := srcIP

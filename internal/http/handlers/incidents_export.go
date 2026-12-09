@@ -31,6 +31,14 @@ var incidentCSVHeader = []string{
 	"ml_confidence",
 	"agent_verdict",
 	"recommended_action",
+	"context_summary",
+	"protocol",
+	"src_port",
+	"dst_port",
+	"total_packets",
+	"total_bytes",
+	"duration_ms",
+	"sensor_id",
 }
 
 // ExportCSV handles GET /api/v1/incidents/export.
@@ -89,6 +97,20 @@ func incidentCSVRow(inc domain.Incident) []string {
 	if inc.DstMAC != nil {
 		dstMAC = *inc.DstMAC
 	}
+	summary := "{}"
+	if len(inc.ContextSummary) > 0 {
+		summary = string(inc.ContextSummary)
+	}
+	protocol, srcPort, dstPort, packets, bytes, duration, sensor := "", "", "", "", "", "", ""
+	if inc.Flow != nil {
+		protocol = inc.Flow.Protocol
+		srcPort = strconv.Itoa(inc.Flow.SrcPort)
+		dstPort = strconv.Itoa(inc.Flow.DstPort)
+		packets = strconv.FormatInt(inc.Flow.TotalPackets, 10)
+		bytes = strconv.FormatInt(inc.Flow.TotalBytes, 10)
+		duration = strconv.FormatInt(inc.Flow.DurationMs, 10)
+		sensor = inc.Flow.SensorID
+	}
 	return []string{
 		inc.ID.String(),
 		inc.CreatedAt.UTC().Format(time.RFC3339),
@@ -103,5 +125,13 @@ func incidentCSVRow(inc domain.Incident) []string {
 		strconv.FormatFloat(inc.MLConfidence, 'f', 4, 64),
 		inc.AgentVerdict,
 		inc.RecommendedAction,
+		summary,
+		protocol,
+		srcPort,
+		dstPort,
+		packets,
+		bytes,
+		duration,
+		sensor,
 	}
 }

@@ -117,7 +117,13 @@ curl -s -OJ "http://localhost:8080/api/v1/incidents/export?severity=CRITICAL&sta
 Допустимые PATCH-статусы: `ACKNOWLEDGED`, `RESOLVED`, `FALSE_POSITIVE`.  
 Переходы: `OPEN → ACKNOWLEDGED|RESOLVED|FALSE_POSITIVE`; `ACKNOWLEDGED → RESOLVED|FALSE_POSITIVE`; `RESOLVED`/`FALSE_POSITIVE` терминальны.
 
-**`GET /api/v1/incidents/export`:** `text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="incidents_YYYY-MM-DD.csv"`. Заголовки: `incident_id`, `created_at`, `flow_id`, `src_ip`, `src_mac`, `dst_ip`, `dst_mac`, `attack_class`, `severity`, `status`, `ml_confidence`, `agent_verdict`, `recommended_action`. Секреты не выгружаются. При усечении: `X-Export-Truncated: true`. Ошибки валидации — JSON `{error}`, не пустой CSV.
+**Incident DTO (list/get/patch):** существующие поля плюс:
+- `context_summary` — JSON-объект Decision Agent (пустой `{}` при отсутствии/битом JSON; секреты не включаются);
+- `flow` — опциональное обогащение из `network_flows` через `LEFT JOIN` по `flow_id` (без N+1): `sensor_id`, `observed_at`, `created_at`, `src_port`, `dst_port`, `protocol`, `duration_ms`, `total_packets`, `total_bytes`; TCP flags (`tcp_syn`/`tcp_ack`/`tcp_rst`) только для `protocol=TCP`. Поле опускается (`omitempty`), если flow отсутствует.
+
+**`GET /api/v1/incidents/export`:** `text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="incidents_YYYY-MM-DD.csv"`. Заголовки: `incident_id`, `created_at`, `flow_id`, `src_ip`, `src_mac`, `dst_ip`, `dst_mac`, `attack_class`, `severity`, `status`, `ml_confidence`, `agent_verdict`, `recommended_action`, `context_summary`, `protocol`, `src_port`, `dst_port`, `total_packets`, `total_bytes`, `duration_ms`, `sensor_id`. Секреты не выгружаются. При усечении: `X-Export-Truncated: true`. Ошибки валидации — JSON `{error}`, не пустой CSV.
+
+**Telegram personal alerts:** форматирование использует класс, severity, маршрут (с dst_port > 0), уверенность модели в классе, краткий вердикт, факты flow (без TCP flags для UDP), рекомендацию; длина ограничена лимитом Telegram. Outbox/eligibility без изменений.
 
 ### Порты в `POST /api/v1/flows` (Sensor contract)
 

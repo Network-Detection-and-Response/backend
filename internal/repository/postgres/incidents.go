@@ -32,6 +32,20 @@ type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
+// incidentSelectColumns selects incident fields plus optional linked flow via LEFT JOIN.
+// Alias `i` = incidents, `f` = network_flows. One query — no N+1.
+const incidentSelectColumns = `
+i.id, i.flow_id, i.created_at, i.src_ip, i.src_mac::text, i.dst_ip, i.dst_mac::text,
+i.attack_class, i.severity, i.status, i.ml_confidence,
+i.agent_verdict, i.recommended_action, i.context_summary,
+f.sensor_id, f.observed_at, f.src_port, f.dst_port, f.protocol,
+f.duration_ms, f.total_packets, f.total_bytes,
+f.tcp_syn, f.tcp_ack, f.tcp_rst, f.created_at`
+
+const incidentFromJoin = `
+FROM incidents i
+LEFT JOIN network_flows f ON f.id = i.flow_id`
+
 // InsertIncident stores a new incident. Pass tx=nil to use the pool directly.
 // It does not begin its own transaction; callers must pass an open tx for atomic multi-step writes.
 func (s *Store) InsertIncident(ctx context.Context, tx pgx.Tx, inc domain.Incident) error {
@@ -104,31 +118,72 @@ func (s *Store) HasIncidentForFlowID(ctx context.Context, flowID uuid.UUID) (boo
 	return exists, nil
 }
 
-// GetIncidentByID returns one incident or pgx.ErrNoRows.
-func (s *Store) GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incident, error) {
-	const q = `
-SELECT id, flow_id, created_at, src_ip, src_mac::text, dst_ip, dst_mac::text,
-       attack_class, severity, status, ml_confidence,
-       agent_verdict, recommended_action, context_summary
-FROM incidents
-WHERE id = $1`
-
+func scanIncidentRow(scan func(dest ...any) error) (domain.Incident, error) {
 	var inc domain.Incident
 	var srcMAC, dstMAC *string
-	err := s.pool.QueryRow(ctx, q, id).Scan(
+	var (
+		sensorID                                           *string
+		observedAt, flowCreatedAt                          *time.Time
+		srcPort, dstPort                                   *int
+		protocol                                           *string
+		durationMs, totalPackets, totalBytes               *int64
+		tcpSyn, tcpAck, tcpRst                             *int64
+	)
+	err := scan(
 		&inc.ID, &inc.FlowID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
 		&inc.AttackClass, &inc.Severity, &inc.Status, &inc.MLConfidence,
 		&inc.AgentVerdict, &inc.RecommendedAction, &inc.ContextSummary,
+		&sensorID, &observedAt, &srcPort, &dstPort, &protocol,
+		&durationMs, &totalPackets, &totalBytes,
+		&tcpSyn, &tcpAck, &tcpRst, &flowCreatedAt,
 	)
 	if err != nil {
 		return domain.Incident{}, err
 	}
 	inc.SrcMAC = srcMAC
 	inc.DstMAC = dstMAC
+	if sensorID != nil && protocol != nil && srcPort != nil && dstPort != nil &&
+		durationMs != nil && totalPackets != nil && totalBytes != nil &&
+		tcpSyn != nil && tcpAck != nil && tcpRst != nil &&
+		observedAt != nil {
+		flow := &domain.IncidentFlow{
+			SensorID:     *sensorID,
+			ObservedAt:   observedAt.UTC(),
+			SrcPort:      *srcPort,
+			DstPort:      *dstPort,
+			Protocol:     *protocol,
+			DurationMs:   *durationMs,
+			TotalPackets: *totalPackets,
+			TotalBytes:   *totalBytes,
+			TCPFlags: domain.TCPFlags{
+				SYN: *tcpSyn,
+				ACK: *tcpAck,
+				RST: *tcpRst,
+			},
+		}
+		if flowCreatedAt != nil {
+			flow.CreatedAt = flowCreatedAt.UTC()
+		}
+		inc.Flow = flow
+	}
+	return inc, nil
+}
+
+// GetIncidentByID returns one incident (with linked flow when present) or pgx.ErrNoRows.
+func (s *Store) GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incident, error) {
+	q := `SELECT ` + incidentSelectColumns + incidentFromJoin + `
+WHERE i.id = $1`
+	inc, err := scanIncidentRow(func(dest ...any) error {
+		return s.pool.QueryRow(ctx, q, id).Scan(dest...)
+	})
+	if err != nil {
+		return domain.Incident{}, err
+	}
 	return inc, nil
 }
 
 // ListIncidents returns a page of incidents and the total matching count.
+// Flow characteristics are loaded in the same query via LEFT JOIN (no N+1).
 func (s *Store) ListIncidents(ctx context.Context, f IncidentListFilter) ([]domain.Incident, int64, error) {
 	if f.Page < 1 {
 		f.Page = 1
@@ -141,7 +196,7 @@ func (s *Store) ListIncidents(ctx context.Context, f IncidentListFilter) ([]doma
 	}
 
 	where, args := buildIncidentWhere(f)
-	countQ := `SELECT COUNT(*) FROM incidents` + where
+	countQ := `SELECT COUNT(*) FROM incidents i` + where
 	var total int64
 	if err := s.pool.QueryRow(ctx, countQ, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count incidents: %w", err)
@@ -149,12 +204,8 @@ func (s *Store) ListIncidents(ctx context.Context, f IncidentListFilter) ([]doma
 
 	offset := (f.Page - 1) * f.PageSize
 	args = append(args, f.PageSize, offset)
-	listQ := `
-SELECT id, flow_id, created_at, src_ip, src_mac::text, dst_ip, dst_mac::text,
-       attack_class, severity, status, ml_confidence,
-       agent_verdict, recommended_action, context_summary
-FROM incidents` + where + `
-ORDER BY created_at DESC
+	listQ := `SELECT ` + incidentSelectColumns + incidentFromJoin + where + `
+ORDER BY i.created_at DESC
 LIMIT $` + itoa(len(args)-1) + ` OFFSET $` + itoa(len(args))
 
 	rows, err := s.pool.Query(ctx, listQ, args...)
@@ -165,17 +216,10 @@ LIMIT $` + itoa(len(args)-1) + ` OFFSET $` + itoa(len(args))
 
 	var out []domain.Incident
 	for rows.Next() {
-		var inc domain.Incident
-		var srcMAC, dstMAC *string
-		if err := rows.Scan(
-			&inc.ID, &inc.FlowID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
-			&inc.AttackClass, &inc.Severity, &inc.Status, &inc.MLConfidence,
-			&inc.AgentVerdict, &inc.RecommendedAction, &inc.ContextSummary,
-		); err != nil {
+		inc, err := scanIncidentRow(rows.Scan)
+		if err != nil {
 			return nil, 0, err
 		}
-		inc.SrcMAC = srcMAC
-		inc.DstMAC = dstMAC
 		out = append(out, inc)
 	}
 	if out == nil {
@@ -189,22 +233,13 @@ func (s *Store) UpdateIncidentStatus(ctx context.Context, id uuid.UUID, status s
 	const q = `
 UPDATE incidents SET status = $2
 WHERE id = $1
-RETURNING id, flow_id, created_at, src_ip, src_mac::text, dst_ip, dst_mac::text,
-          attack_class, severity, status, ml_confidence,
-          agent_verdict, recommended_action, context_summary`
-	var inc domain.Incident
-	var srcMAC, dstMAC *string
-	err := s.pool.QueryRow(ctx, q, id, status).Scan(
-		&inc.ID, &inc.FlowID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
-		&inc.AttackClass, &inc.Severity, &inc.Status, &inc.MLConfidence,
-		&inc.AgentVerdict, &inc.RecommendedAction, &inc.ContextSummary,
-	)
+RETURNING id`
+	var updatedID uuid.UUID
+	err := s.pool.QueryRow(ctx, q, id, status).Scan(&updatedID)
 	if err != nil {
 		return domain.Incident{}, err
 	}
-	inc.SrcMAC = srcMAC
-	inc.DstMAC = dstMAC
-	return inc, nil
+	return s.GetIncidentByID(ctx, updatedID)
 }
 
 func buildIncidentWhere(f IncidentListFilter) (string, []any) {
@@ -215,16 +250,16 @@ func buildIncidentWhere(f IncidentListFilter) (string, []any) {
 		parts = append(parts, fmt.Sprintf(expr, len(args)))
 	}
 	if f.Severity != nil {
-		add("severity = $%d", *f.Severity)
+		add("i.severity = $%d", *f.Severity)
 	}
 	if f.Status != nil {
-		add("status = $%d", *f.Status)
+		add("i.status = $%d", *f.Status)
 	}
 	if f.Since != nil {
-		add("created_at >= $%d", f.Since.UTC())
+		add("i.created_at >= $%d", f.Since.UTC())
 	}
 	if f.Until != nil {
-		add("created_at <= $%d", f.Until.UTC())
+		add("i.created_at <= $%d", f.Until.UTC())
 	}
 	if len(parts) == 0 {
 		return "", args

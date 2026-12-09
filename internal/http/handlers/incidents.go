@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
@@ -18,20 +20,80 @@ type Incidents struct {
 	Service *incidents.Service
 }
 
+// incidentFlowDTO is structured network_flows enrichment. Omitted when no linked flow.
+type incidentFlowDTO struct {
+	SensorID     string `json:"sensor_id"`
+	ObservedAt   string `json:"observed_at"`
+	CreatedAt    string `json:"created_at,omitempty"`
+	SrcPort      int    `json:"src_port"`
+	DstPort      int    `json:"dst_port"`
+	Protocol     string `json:"protocol"`
+	DurationMs   int64  `json:"duration_ms"`
+	TotalPackets int64  `json:"total_packets"`
+	TotalBytes   int64  `json:"total_bytes"`
+	// TCP flags only for TCP; omitted for UDP/ICMP/other to avoid false signals.
+	TCPSyn *int64 `json:"tcp_syn,omitempty"`
+	TCPAck *int64 `json:"tcp_ack,omitempty"`
+	TCPRst *int64 `json:"tcp_rst,omitempty"`
+}
+
 type incidentDTO struct {
-	IncidentID        string  `json:"incident_id"`
-	CreatedAt         string  `json:"created_at"`
-	FlowID            *string `json:"flow_id"`
-	SrcIP             string  `json:"src_ip"`
-	SrcMAC            *string `json:"src_mac"`
-	DstIP             string  `json:"dst_ip"`
-	DstMAC            *string `json:"dst_mac"`
-	AttackClass       string  `json:"attack_class"`
-	Severity          string  `json:"severity"`
-	Status            string  `json:"status"`
-	MLConfidence      float64 `json:"ml_confidence"`
-	AgentVerdict      string  `json:"agent_verdict"`
-	RecommendedAction string  `json:"recommended_action"`
+	IncidentID        string          `json:"incident_id"`
+	CreatedAt         string          `json:"created_at"`
+	FlowID            *string         `json:"flow_id"`
+	SrcIP             string          `json:"src_ip"`
+	SrcMAC            *string         `json:"src_mac"`
+	DstIP             string          `json:"dst_ip"`
+	DstMAC            *string         `json:"dst_mac"`
+	AttackClass       string          `json:"attack_class"`
+	Severity          string          `json:"severity"`
+	Status            string          `json:"status"`
+	MLConfidence      float64         `json:"ml_confidence"`
+	AgentVerdict      string          `json:"agent_verdict"`
+	RecommendedAction string          `json:"recommended_action"`
+	ContextSummary    json.RawMessage `json:"context_summary"`
+	Flow              *incidentFlowDTO `json:"flow,omitempty"`
+}
+
+func sanitizeContextSummary(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	if !json.Valid(raw) {
+		return json.RawMessage(`{}`)
+	}
+	// Reject non-object JSON (arrays/scalars) — Decision Agent stores an object.
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return json.RawMessage(`{}`)
+	}
+	return raw
+}
+
+func toIncidentFlowDTO(f *domain.IncidentFlow) *incidentFlowDTO {
+	if f == nil {
+		return nil
+	}
+	dto := &incidentFlowDTO{
+		SensorID:     f.SensorID,
+		ObservedAt:   f.ObservedAt.UTC().Format(time.RFC3339),
+		SrcPort:      f.SrcPort,
+		DstPort:      f.DstPort,
+		Protocol:     f.Protocol,
+		DurationMs:   f.DurationMs,
+		TotalPackets: f.TotalPackets,
+		TotalBytes:   f.TotalBytes,
+	}
+	if !f.CreatedAt.IsZero() {
+		dto.CreatedAt = f.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if strings.EqualFold(strings.TrimSpace(f.Protocol), "TCP") {
+		syn, ack, rst := f.TCPFlags.SYN, f.TCPFlags.ACK, f.TCPFlags.RST
+		dto.TCPSyn = &syn
+		dto.TCPAck = &ack
+		dto.TCPRst = &rst
+	}
+	return dto
 }
 
 func toIncidentDTO(inc domain.Incident) incidentDTO {
@@ -48,6 +110,8 @@ func toIncidentDTO(inc domain.Incident) incidentDTO {
 		MLConfidence:      inc.MLConfidence,
 		AgentVerdict:      inc.AgentVerdict,
 		RecommendedAction: inc.RecommendedAction,
+		ContextSummary:    sanitizeContextSummary(inc.ContextSummary),
+		Flow:              toIncidentFlowDTO(inc.Flow),
 	}
 	if inc.FlowID != nil {
 		s := inc.FlowID.String()
