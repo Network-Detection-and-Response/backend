@@ -12,6 +12,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/agent"
 	"github.com/Network-Detection-and-Response/backend/internal/config"
+	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	httpapi "github.com/Network-Detection-and-Response/backend/internal/http"
 	"github.com/Network-Detection-and-Response/backend/internal/integrations/ml"
 	"github.com/Network-Detection-and-Response/backend/internal/notifications"
@@ -20,10 +21,13 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
 	cmdsvc "github.com/Network-Detection-and-Response/backend/internal/service/commands"
+	"github.com/Network-Detection-and-Response/backend/internal/service/devices"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
 	"github.com/Network-Detection-and-Response/backend/internal/service/isolationjobs"
+	legalsvc "github.com/Network-Detection-and-Response/backend/internal/service/legal"
+	"github.com/Network-Detection-and-Response/backend/internal/service/orgs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/pcapjobs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
@@ -31,6 +35,8 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/service/telegramsend"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	tgbot "github.com/Network-Detection-and-Response/backend/internal/telegram"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -163,8 +169,23 @@ func main() {
 	})
 	statsSvc := stats.NewService(store)
 	flowListSvc := flows.NewService(store)
+	legalSvc := legalsvc.NewService(store)
+	legalSvc.AcceptanceRequired = cfg.LegalAcceptanceRequired
+	if err := legalSvc.Sync(ctx); err != nil {
+		log.Error("legal_catalog_sync_failed", "error", err.Error())
+		os.Exit(1)
+	}
 	authSvc := authsvc.NewService(store, cfg.SessionTTL)
+	authSvc.Legal = legalSvc
+	authSvc.RequireLegalAcceptance = cfg.LegalAcceptanceRequired
+	log.Info("legal_module_ready",
+		"acceptance_required", cfg.LegalAcceptanceRequired,
+		"documents_are_draft", legalsvc.DocumentsAreDraft(),
+	)
+	deviceSvc := devices.NewService(store, cfg.EnrollmentTokenTTL)
+	orgSvc := orgs.NewService(store)
 	telegramSvc := telegramsvc.NewService(store, cfg.TelegramBotUsername, cfg.TelegramLinkTokenTTL)
+	telegramSvc.Consent = legalSvc
 
 	commandSvc := cmdsvc.New(store, cmdsvc.Config{
 		DefaultTTL: cfg.CommandDefaultTTL,
@@ -252,21 +273,32 @@ func main() {
 	})
 	sendWorker.Start(context.Background())
 
+	tenantResolver := httpapi.TenantResolverAdapter{
+		ListFn: func(c *gin.Context, userID uuid.UUID) ([]domain.OrganizationMembership, []domain.Organization, error) {
+			return store.ListActiveMembershipsByUserID(c.Request.Context(), userID)
+		},
+	}
+
 	router := httpapi.NewRouter(httpapi.Dependencies{
-		Config:           cfg,
-		Log:              log,
-		DB:               pool,
-		FlowEnqueuer:     queue,
-		FlowListService:  flowListSvc,
-		IncidentService:  incidentSvc,
-		TopologyService:  topologySvc,
-		StatsService:     statsSvc,
-		AuthService:      authSvc,
-		TelegramService:  telegramSvc,
-		CommandService:   commandSvc,
-		PCAPService:      pcapSvc,
-		IsolationService: isolationSvc,
-		Realtime:         hub,
+		Config:            cfg,
+		Log:               log,
+		DB:                pool,
+		FlowEnqueuer:      queue,
+		FlowListService:   flowListSvc,
+		IncidentService:   incidentSvc,
+		TopologyService:   topologySvc,
+		StatsService:      statsSvc,
+		AuthService:       authSvc,
+		LegalService:      legalSvc,
+		TelegramService:   telegramSvc,
+		CommandService:    commandSvc,
+		PCAPService:       pcapSvc,
+		IsolationService:  isolationSvc,
+		DeviceService:     deviceSvc,
+		OrgService:        orgSvc,
+		TenantResolver:    tenantResolver,
+		DeviceKeyResolver: store,
+		Realtime:          hub,
 	})
 
 	srv := &http.Server{

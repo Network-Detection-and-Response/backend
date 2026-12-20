@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -21,10 +22,11 @@ type AttackEndpointPair struct {
 // TopologyQuery controls which nodes/edges are returned for the topology API.
 // ActiveSince=nil means "all time". MaxNodes/MaxEdges must be > 0.
 type TopologyQuery struct {
-	AttackSince time.Time
-	ActiveSince *time.Time
-	MaxNodes    int
-	MaxEdges    int
+	OrganizationID uuid.UUID
+	AttackSince    time.Time
+	ActiveSince    *time.Time
+	MaxNodes       int
+	MaxEdges       int
 }
 
 // TopologySnapshotResult is a bounded topology load with explicit totals.
@@ -44,13 +46,22 @@ type TopologySnapshotResult struct {
 // (OPEN or ACKNOWLEDGED) and created_at >= since (UTC).
 // Used to compute is_compromised / is_under_attack at read time.
 func (s *Store) ListActiveAttackPairs(ctx context.Context, since time.Time) ([]AttackEndpointPair, error) {
+	return s.ListActiveAttackPairsInOrg(ctx, uuid.Nil, since)
+}
+
+// ListActiveAttackPairsInOrg returns active incident endpoints for one organization.
+func (s *Store) ListActiveAttackPairsInOrg(ctx context.Context, orgID uuid.UUID, since time.Time) ([]AttackEndpointPair, error) {
+	if orgID == uuid.Nil {
+		return nil, fmt.Errorf("organization_id is required")
+	}
 	const q = `
 SELECT src_ip, src_mac::text, dst_ip, dst_mac::text
 FROM incidents
-WHERE created_at >= $1
+WHERE organization_id = $1
+  AND created_at >= $2
   AND status IN ('OPEN', 'ACKNOWLEDGED')`
 
-	rows, err := s.pool.Query(ctx, q, since.UTC())
+	rows, err := s.pool.Query(ctx, q, orgID, since.UTC())
 	if err != nil {
 		return nil, fmt.Errorf("list active attack pairs: %w", err)
 	}
@@ -79,23 +90,26 @@ func (s *Store) TopologySnapshot(ctx context.Context, q TopologyQuery) (Topology
 	if q.MaxEdges <= 0 {
 		q.MaxEdges = 1500
 	}
+	if q.OrganizationID == uuid.Nil {
+		return TopologySnapshotResult{}, fmt.Errorf("organization_id is required")
+	}
 
 	var out TopologySnapshotResult
 
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_nodes`).Scan(&out.TotalNodes); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_nodes WHERE organization_id = $1`, q.OrganizationID).Scan(&out.TotalNodes); err != nil {
 		return TopologySnapshotResult{}, fmt.Errorf("count nodes: %w", err)
 	}
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_edges`).Scan(&out.TotalEdges); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_edges WHERE organization_id = $1`, q.OrganizationID).Scan(&out.TotalEdges); err != nil {
 		return TopologySnapshotResult{}, fmt.Errorf("count edges: %w", err)
 	}
 
-	matchedNodes, err := s.countNodesSince(ctx, q.ActiveSince)
+	matchedNodes, err := s.countNodesSinceOrg(ctx, q.OrganizationID, q.ActiveSince)
 	if err != nil {
 		return TopologySnapshotResult{}, err
 	}
 	out.MatchedNodes = matchedNodes
 
-	nodes, err := s.listNodesSince(ctx, q.ActiveSince, q.MaxNodes)
+	nodes, err := s.listNodesSinceOrg(ctx, q.OrganizationID, q.ActiveSince, q.MaxNodes)
 	if err != nil {
 		return TopologySnapshotResult{}, err
 	}
@@ -106,7 +120,7 @@ func (s *Store) TopologySnapshot(ctx context.Context, q TopologyQuery) (Topology
 		nodeIDs = append(nodeIDs, n.ID)
 	}
 
-	matchedEdges, err := s.countEdgesAmong(ctx, q.ActiveSince, nil)
+	matchedEdges, err := s.countEdgesAmongOrg(ctx, q.OrganizationID, q.ActiveSince, nil)
 	if err != nil {
 		return TopologySnapshotResult{}, err
 	}
@@ -123,7 +137,7 @@ func (s *Store) TopologySnapshot(ctx context.Context, q TopologyQuery) (Topology
 	}
 	out.Edges = edges
 
-	pairs, err := s.ListActiveAttackPairs(ctx, q.AttackSince)
+	pairs, err := s.ListActiveAttackPairsInOrg(ctx, q.OrganizationID, q.AttackSince)
 	if err != nil {
 		return TopologySnapshotResult{}, err
 	}
@@ -161,38 +175,39 @@ func (s *Store) TopologySnapshot(ctx context.Context, q TopologyQuery) (Topology
 	return out, nil
 }
 
-func (s *Store) countNodesSince(ctx context.Context, since *time.Time) (int, error) {
+func (s *Store) countNodesSinceOrg(ctx context.Context, orgID uuid.UUID, since *time.Time) (int, error) {
 	var n int
 	if since == nil {
-		err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_nodes`).Scan(&n)
+		err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_nodes WHERE organization_id = $1`, orgID).Scan(&n)
 		return n, err
 	}
 	err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM network_nodes WHERE last_seen >= $1`,
-		since.UTC(),
+		`SELECT COUNT(*) FROM network_nodes WHERE organization_id = $1 AND last_seen >= $2`,
+		orgID, since.UTC(),
 	).Scan(&n)
 	return n, err
 }
 
-func (s *Store) listNodesSince(ctx context.Context, since *time.Time, limit int) ([]domain.Node, error) {
+func (s *Store) listNodesSinceOrg(ctx context.Context, orgID uuid.UUID, since *time.Time, limit int) ([]domain.Node, error) {
 	var (
 		rows pgx.Rows
 		err  error
 	)
-	const cols = `id, mac_address::text, ip_address, device_type, first_seen, last_seen, is_compromised, updated_at`
+	const cols = `id, organization_id, mac_address::text, ip_address, device_type, first_seen, last_seen, is_compromised, updated_at`
 	if since == nil {
 		rows, err = s.pool.Query(ctx, `
 SELECT `+cols+`
 FROM network_nodes
+WHERE organization_id = $1
 ORDER BY last_seen DESC, id ASC
-LIMIT $1`, limit)
+LIMIT $2`, orgID, limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
 SELECT `+cols+`
 FROM network_nodes
-WHERE last_seen >= $1
+WHERE organization_id = $1 AND last_seen >= $2
 ORDER BY last_seen DESC, id ASC
-LIMIT $2`, since.UTC(), limit)
+LIMIT $3`, orgID, since.UTC(), limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list topology nodes: %w", err)
@@ -204,7 +219,7 @@ LIMIT $2`, since.UTC(), limit)
 		var n domain.Node
 		var mac *string
 		if err := rows.Scan(
-			&n.ID, &mac, &n.IPAddress, &n.DeviceType,
+			&n.ID, &n.OrganizationID, &mac, &n.IPAddress, &n.DeviceType,
 			&n.FirstSeen, &n.LastSeen, &n.IsCompromised, &n.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -213,6 +228,34 @@ LIMIT $2`, since.UTC(), limit)
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) countEdgesAmongOrg(ctx context.Context, orgID uuid.UUID, since *time.Time, nodeIDs []string) (int, error) {
+	var n int
+	if len(nodeIDs) == 0 {
+		if since == nil {
+			err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_edges WHERE organization_id = $1`, orgID).Scan(&n)
+			return n, err
+		}
+		err := s.pool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM network_edges WHERE organization_id = $1 AND last_seen >= $2`,
+			orgID, since.UTC(),
+		).Scan(&n)
+		return n, err
+	}
+	if since == nil {
+		err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM network_edges
+WHERE organization_id = $1 AND source_node_id = ANY($2) AND target_node_id = ANY($2)`, orgID, nodeIDs).Scan(&n)
+		return n, err
+	}
+	err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM network_edges
+WHERE organization_id = $1
+  AND last_seen >= $2
+  AND source_node_id = ANY($3)
+  AND target_node_id = ANY($3)`, orgID, since.UTC(), nodeIDs).Scan(&n)
+	return n, err
 }
 
 func (s *Store) countEdgesAmong(ctx context.Context, since *time.Time, nodeIDs []string) (int, error) {

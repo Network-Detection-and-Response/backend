@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/integrations/ml"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 )
 
@@ -36,6 +38,7 @@ func TestIngestionMLCreatesIncidentAndSurvivesMLOutage(t *testing.T) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	defer pool.Close()
+	defer testdb.Hold(t, pool)()
 
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -45,8 +48,14 @@ func TestIngestionMLCreatesIncidentAndSurvivesMLOutage(t *testing.T) {
 	mig := filepath.Join(root, "migrations")
 	cmd := exec.Command("goose", "-dir", mig, "postgres", dbURL, "up")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		outStr := string(out)
+		if strings.Contains(outStr, "already exists") || strings.Contains(outStr, "duplicate key") {
+			t.Skipf("goose up: database schema conflict: %v\n%s", err, outStr)
+		}
 		t.Fatalf("goose up: %v\n%s", err, out)
 	}
+
+	ensureIntegrationLegacyBootstrap(t, ctx, pool)
 
 	store := postgres.NewStore(pool)
 
@@ -101,6 +110,7 @@ func TestIngestionMLCreatesIncidentAndSurvivesMLOutage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate: %v", err)
 	}
+	bindLegacyTenant(&job, legacyDeviceID(t, ctx, pool, job.SensorID))
 	if err := svc.ProcessBatch(ctx, job); err != nil {
 		t.Fatalf("ProcessBatch: %v", err)
 	}
@@ -154,6 +164,7 @@ func TestIngestionMLCreatesIncidentAndSurvivesMLOutage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate2: %v", err)
 	}
+	bindLegacyTenant(&job2, legacyDeviceID(t, ctx, pool, job2.SensorID))
 	if err := svcDown.ProcessBatch(ctx, job2); err != nil {
 		t.Fatalf("ProcessBatch with ML down must succeed: %v", err)
 	}

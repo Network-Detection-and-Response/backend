@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
@@ -55,6 +56,24 @@ func (h *Flows) AcceptBatch(c *gin.Context) {
 		return
 	}
 
+	deviceID, okDevice := middleware.DeviceIDFromContext(c)
+	orgID, okOrg := middleware.SensorOrganizationIDFromContext(c)
+	if !okDevice || !okOrg {
+		response.WriteUnauthorized(c, "invalid sensor API key")
+		return
+	}
+	// Ownership is always taken from authenticated device credentials — never from JSON body.
+	if authDev, ok := middleware.AuthenticatedDeviceFromContext(c); ok {
+		job.SensorID = authDev.Device.SensorID
+	}
+	job.OrganizationID = orgID
+	job.DeviceID = deviceID
+	for i := range job.Flows {
+		job.Flows[i].OrganizationID = orgID
+		job.Flows[i].DeviceID = deviceID
+		job.Flows[i].SensorID = job.SensorID
+	}
+
 	if h.Enqueuer == nil || !h.Enqueuer.TryEnqueue(job) {
 		response.WriteError(c, http.StatusServiceUnavailable, response.CodeQueueFull,
 			"processing queue is full; retry later")
@@ -89,9 +108,15 @@ func (h *Flows) List(c *gin.Context) {
 		return
 	}
 
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
 	result, err := h.ListService.List(c.Request.Context(), flows.ListQuery{
-		Limit:  limit,
-		Offset: offset,
+		OrganizationID: orgID,
+		Limit:          limit,
+		Offset:         offset,
 	})
 	if err != nil {
 		if errors.Is(err, flows.ErrValidation) {

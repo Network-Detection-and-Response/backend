@@ -9,6 +9,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -25,6 +26,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	defer pool.Close()
+	defer testdb.Hold(t, pool)()
 
 	runGoose(t, dbURL, "up")
 	store := postgres.NewStore(pool)
@@ -35,7 +37,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 
 	flows := []domain.Flow{
 		{
-			ID: uuid.New(), BatchID: batchID, SensorID: sensorID,
+			ID: uuid.New(), BatchID: batchID, SensorID: sensorID, OrganizationID: domain.LegacyOrganizationID,
 			ObservedAt: now.Add(-2 * time.Minute),
 			SrcIP:      netip.MustParseAddr("10.50.0.1"),
 			DstIP:      netip.MustParseAddr("10.50.0.2"),
@@ -44,7 +46,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 			TCPFlags: domain.TCPFlags{SYN: 1, ACK: 3, RST: 0},
 		},
 		{
-			ID: uuid.New(), BatchID: batchID, SensorID: sensorID,
+			ID: uuid.New(), BatchID: batchID, SensorID: sensorID, OrganizationID: domain.LegacyOrganizationID,
 			ObservedAt: now.Add(-2 * time.Minute).Add(5 * time.Second),
 			SrcIP:      netip.MustParseAddr("10.50.0.3"),
 			DstIP:      netip.MustParseAddr("10.50.0.4"),
@@ -52,7 +54,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 			DurationMs: 1, TotalPackets: 2, TotalBytes: 128,
 		},
 		{
-			ID: uuid.New(), BatchID: batchID, SensorID: sensorID,
+			ID: uuid.New(), BatchID: batchID, SensorID: sensorID, OrganizationID: domain.LegacyOrganizationID,
 			ObservedAt: now.Add(-40 * time.Minute),
 			SrcIP:      netip.MustParseAddr("10.50.0.5"),
 			DstIP:      netip.MustParseAddr("10.50.0.6"),
@@ -69,7 +71,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 		t.Fatalf("InsertFlows: %v", err)
 	}
 
-	ov, err := store.LoadOverviewStats(ctx, now.Add(-1*time.Hour))
+	ov, err := store.LoadOverviewStatsByOrg(ctx, domain.LegacyOrganizationID, now.Add(-1*time.Hour))
 	if err != nil {
 		t.Fatalf("LoadOverviewStats: %v", err)
 	}
@@ -100,7 +102,7 @@ func TestStatsOverviewTCPFlagsSensorsAndTimeseries(t *testing.T) {
 
 	since := now.Add(-60 * time.Minute)
 	until := now.Add(time.Minute)
-	buckets, err := store.LoadMinuteBuckets(ctx, since, until)
+	buckets, err := store.LoadMinuteBucketsByOrg(ctx, domain.LegacyOrganizationID, since, until)
 	if err != nil {
 		t.Fatalf("LoadMinuteBuckets: %v", err)
 	}

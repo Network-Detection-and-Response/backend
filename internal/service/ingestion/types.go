@@ -14,8 +14,10 @@ import (
 // Safe client policy: do not retry after 202; retry only after 503 or a transport
 // failure before a response (ambiguous timeouts still risk duplicates).
 type BatchJob struct {
-	BatchID    uuid.UUID
-	SensorID   string
-	ObservedAt time.Time
-	Flows      []domain.Flow
+	BatchID        uuid.UUID
+	SensorID       string
+	OrganizationID uuid.UUID
+	DeviceID       uuid.UUID
+	ObservedAt     time.Time
+	Flows          []domain.Flow
 }

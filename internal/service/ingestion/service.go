@@ -66,7 +66,7 @@ type IncidentNotifier interface {
 
 // EventPublisher fans out realtime dashboard events without blocking the pipeline.
 type EventPublisher interface {
-	Publish(evt realtime.Event)
+	PublishToOrg(orgID uuid.UUID, evt realtime.Event)
 }
 
 // Options configures optional ML / decision / notification wiring.
@@ -136,6 +136,14 @@ func (s *Service) ProcessBatch(ctx context.Context, job BatchJob) error {
 		return err
 	}
 
+	if job.DeviceID != uuid.Nil {
+		if touch, ok := s.store.(interface {
+			TouchDeviceActivity(ctx context.Context, deviceID uuid.UUID, observedAt time.Time, flowCount int, now time.Time) error
+		}); ok {
+			_ = touch.TouchDeviceActivity(ctx, job.DeviceID, job.ObservedAt, len(job.Flows), time.Now().UTC())
+		}
+	}
+
 	s.publishBatchEvents(job, len(nodes), len(edges))
 	s.scoreAndDecide(ctx, job)
 	return nil
@@ -148,12 +156,12 @@ func (s *Service) publishBatchEvents(job BatchJob, nodeCount, edgeCount int) {
 	if evt, err := realtime.FlowStatsEvent(job.BatchID, job.Flows); err != nil {
 		s.log.Error("ws_flow_stats_build_failed", "batch_id", job.BatchID.String(), "error", err.Error())
 	} else {
-		s.realtime.Publish(evt)
+		s.realtime.PublishToOrg(job.OrganizationID, evt)
 	}
 	if evt, err := realtime.TopologyUpdatedEvent(job.BatchID, nodeCount, edgeCount); err != nil {
 		s.log.Error("ws_topology_event_build_failed", "batch_id", job.BatchID.String(), "error", err.Error())
 	} else {
-		s.realtime.Publish(evt)
+		s.realtime.PublishToOrg(job.OrganizationID, evt)
 	}
 }
 
@@ -203,7 +211,13 @@ func (s *Service) scoreAndDecide(ctx context.Context, job BatchJob) {
 			Schedules:           schedules,
 			RecentSrcFlowWindow: s.historyWindow,
 		}
-		if count, err := s.decisions.CountRecentFlowsBySrcIP(ctx, flow.SrcIP, flow.ObservedAt.Add(-s.historyWindow)); err == nil {
+		if counter, ok := s.decisions.(interface {
+			CountRecentFlowsBySrcIPInOrg(ctx context.Context, orgID uuid.UUID, srcIP netip.Addr, since time.Time) (int64, error)
+		}); ok && flow.OrganizationID != uuid.Nil {
+			if count, err := counter.CountRecentFlowsBySrcIPInOrg(ctx, flow.OrganizationID, flow.SrcIP, flow.ObservedAt.Add(-s.historyWindow)); err == nil {
+				agentCtx.RecentSrcFlowCount = count
+			}
+		} else if count, err := s.decisions.CountRecentFlowsBySrcIP(ctx, flow.SrcIP, flow.ObservedAt.Add(-s.historyWindow)); err == nil {
 			agentCtx.RecentSrcFlowCount = count
 		}
 
@@ -283,7 +297,7 @@ func (s *Service) scoreAndDecide(ctx context.Context, job BatchJob) {
 					"error", err.Error(),
 				)
 			} else {
-				s.realtime.Publish(evt)
+				s.realtime.PublishToOrg(inc.OrganizationID, evt)
 			}
 		}
 	}
@@ -295,6 +309,7 @@ func aggregateTopology(job BatchJob) ([]domain.Node, []domain.Edge) {
 		src, dst, proto string
 	}
 	edgeMap := make(map[edgeKey]domain.Edge)
+	orgID := job.OrganizationID
 
 	for _, f := range job.Flows {
 		srcOK := usableTopologyAddr(f.SrcIP)
@@ -305,25 +320,27 @@ func aggregateTopology(job BatchJob) ([]domain.Node, []domain.Edge) {
 
 		var srcID, dstID string
 		if srcOK {
-			srcID = domain.MakeNodeID(f.SrcMAC, f.SrcIP)
+			srcID = domain.MakeOrgNodeID(orgID, f.SrcMAC, f.SrcIP)
 			upsertNodeLocal(nodeMap, domain.Node{
-				ID:         srcID,
-				MACAddress: f.SrcMAC,
-				IPAddress:  f.SrcIP,
-				DeviceType: "unknown",
-				FirstSeen:  f.ObservedAt,
-				LastSeen:   f.ObservedAt,
+				ID:             srcID,
+				OrganizationID: orgID,
+				MACAddress:     f.SrcMAC,
+				IPAddress:      f.SrcIP,
+				DeviceType:     "unknown",
+				FirstSeen:      f.ObservedAt,
+				LastSeen:       f.ObservedAt,
 			})
 		}
 		if dstOK {
-			dstID = domain.MakeNodeID(f.DstMAC, f.DstIP)
+			dstID = domain.MakeOrgNodeID(orgID, f.DstMAC, f.DstIP)
 			upsertNodeLocal(nodeMap, domain.Node{
-				ID:         dstID,
-				MACAddress: f.DstMAC,
-				IPAddress:  f.DstIP,
-				DeviceType: "unknown",
-				FirstSeen:  f.ObservedAt,
-				LastSeen:   f.ObservedAt,
+				ID:             dstID,
+				OrganizationID: orgID,
+				MACAddress:     f.DstMAC,
+				IPAddress:      f.DstIP,
+				DeviceType:     "unknown",
+				FirstSeen:      f.ObservedAt,
+				LastSeen:       f.ObservedAt,
 			})
 		}
 		if !srcOK || !dstOK {
@@ -340,13 +357,14 @@ func aggregateTopology(job BatchJob) ([]domain.Node, []domain.Edge) {
 			edgeMap[k] = existing
 		} else {
 			edgeMap[k] = domain.Edge{
-				ID:           uuid.New(),
-				SourceNodeID: srcID,
-				TargetNodeID: dstID,
-				Protocol:     f.Protocol,
-				TotalBytes:   f.TotalBytes,
-				TotalPackets: f.TotalPackets,
-				LastSeen:     f.ObservedAt,
+				ID:             uuid.New(),
+				OrganizationID: orgID,
+				SourceNodeID:   srcID,
+				TargetNodeID:   dstID,
+				Protocol:       f.Protocol,
+				TotalBytes:     f.TotalBytes,
+				TotalPackets:   f.TotalPackets,
+				LastSeen:       f.ObservedAt,
 			}
 		}
 	}

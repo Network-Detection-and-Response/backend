@@ -11,6 +11,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -27,6 +28,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	defer pool.Close()
+	defer testdb.Hold(t, pool)()
 
 	runGoose(t, dbURL, "up")
 	store := postgres.NewStore(pool)
@@ -39,7 +41,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 
 	err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 		return store.InsertFlows(ctx, tx, []domain.Flow{{
-			ID: flowID, BatchID: batchID, SensorID: "outbox-it", ObservedAt: now,
+			ID: flowID, BatchID: batchID, SensorID: "outbox-it", OrganizationID: domain.LegacyOrganizationID, ObservedAt: now,
 			SrcIP: srcIP, DstIP: dstIP, SrcPort: 1234, DstPort: 80, Protocol: "TCP",
 			DurationMs: 1, TotalPackets: 1, TotalBytes: 1,
 		}})
@@ -50,7 +52,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 
 	incID := uuid.New()
 	inc := domain.Incident{
-		ID: incID, FlowID: &flowID, CreatedAt: now,
+		ID: incID, FlowID: &flowID, OrganizationID: domain.LegacyOrganizationID, CreatedAt: now,
 		SrcIP: srcIP, DstIP: dstIP,
 		AttackClass: domain.AttackDDoS, Severity: domain.SeverityHigh, Status: domain.StatusOpen,
 		MLConfidence: 0.91, AgentVerdict: "test", RecommendedAction: "check",
@@ -91,7 +93,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 
 	// Partial UNIQUE on flow_id: second incident for same flow must fail cleanly.
 	dup := domain.Incident{
-		ID: uuid.New(), FlowID: &flowID, CreatedAt: now.Add(time.Second),
+		ID: uuid.New(), FlowID: &flowID, OrganizationID: domain.LegacyOrganizationID, CreatedAt: now.Add(time.Second),
 		SrcIP: srcIP, DstIP: dstIP,
 		AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
 		MLConfidence: 0.99, AgentVerdict: "dup", RecommendedAction: "check",
@@ -106,7 +108,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 	flow2 := uuid.New()
 	err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 		return store.InsertFlows(ctx, tx, []domain.Flow{{
-			ID: flow2, BatchID: batchID, SensorID: "outbox-it", ObservedAt: now,
+			ID: flow2, BatchID: batchID, SensorID: "outbox-it", OrganizationID: domain.LegacyOrganizationID, ObservedAt: now,
 			SrcIP: srcIP, DstIP: dstIP, SrcPort: 2222, DstPort: 443, Protocol: "TCP",
 			DurationMs: 1, TotalPackets: 1, TotalBytes: 1,
 		}})
@@ -116,7 +118,7 @@ func TestIncidentOutboxAtomicAndFlowUnique(t *testing.T) {
 	}
 	rollbackID := uuid.New()
 	rollbackInc := domain.Incident{
-		ID: rollbackID, FlowID: &flow2, CreatedAt: now,
+		ID: rollbackID, FlowID: &flow2, OrganizationID: domain.LegacyOrganizationID, CreatedAt: now,
 		SrcIP: srcIP, DstIP: dstIP,
 		AttackClass: domain.AttackPortScan, Severity: domain.SeverityMedium, Status: domain.StatusOpen,
 		MLConfidence: 0.7, AgentVerdict: "rollback", RecommendedAction: "check",

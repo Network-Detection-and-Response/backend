@@ -15,6 +15,26 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+var testWSOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000077")
+
+func serveWS(hub *realtime.Hub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeWS(w, r, testWSOrgID)
+	}
+}
+
+func waitHubClients(t *testing.T, hub *realtime.Hub, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hub.ClientCount() == n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("clients=%d want %d", hub.ClientCount(), n)
+}
+
 func TestEventEnvelopeFormat(t *testing.T) {
 	inc := domain.Incident{
 		ID:       uuid.MustParse("11111111-1111-1111-1111-111111111111"),
@@ -65,7 +85,7 @@ func TestHubPublishAndDisconnect(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -73,6 +93,7 @@ func TestHubPublishAndDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
+	waitHubClients(t, hub, 1)
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 
@@ -85,7 +106,7 @@ func TestHubPublishAndDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.Publish(evt)
+	hub.PublishToOrg(testWSOrgID, evt)
 
 	_, msg, err := conn.ReadMessage()
 	if err != nil {
@@ -119,7 +140,7 @@ func TestHubRejectsDisallowedOrigin(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -144,7 +165,7 @@ func TestHubAllowsConfiguredOrigin(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -158,7 +179,7 @@ func TestHubAllowsConfiguredOrigin(t *testing.T) {
 }
 
 func TestHubConnectWithoutAuthHeaders(t *testing.T) {
-	// Educational stand: dashboard WS matches REST — no user session/token required.
+	// Hub upgrade itself does not re-check cookies; HTTP middleware enforces session+tenant.
 	hub := realtime.NewHub(realtime.Config{
 		AllowedOrigins: []string{"http://localhost:5173"},
 		ClientBuffer:   4,
@@ -168,15 +189,16 @@ func TestHubConnectWithoutAuthHeaders(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil) // no Authorization / API key
 	if err != nil {
-		t.Fatalf("unauthenticated dial should succeed on educational stand: %v", err)
+		t.Fatalf("hub upgrade without extra auth headers should succeed: %v", err)
 	}
 	defer conn.Close()
+	waitHubClients(t, hub, 1)
 
 	evt, err := realtime.IncidentAlertEvent(domain.Incident{
 		ID:       uuid.New(),
@@ -186,10 +208,10 @@ func TestHubConnectWithoutAuthHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.Publish(evt)
+	hub.PublishToOrg(testWSOrgID, evt)
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, _, err := conn.ReadMessage(); err != nil {
-		t.Fatalf("unauthenticated client can receive events by design: %v", err)
+		t.Fatalf("org-bound client should receive org events: %v", err)
 	}
 }
 
@@ -202,7 +224,7 @@ func TestHubMultipleClientsReceiveEvents(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
@@ -238,7 +260,7 @@ func TestHubMultipleClientsReceiveEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.Publish(evt)
+	hub.PublishToOrg(testWSOrgID, evt)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
@@ -283,7 +305,7 @@ func TestHubShutdownClosesClients(t *testing.T) {
 		PingPeriod:   time.Second,
 	}, nil)
 
-	srv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	srv := httptest.NewServer(serveWS(hub))
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 

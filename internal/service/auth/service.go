@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
 	appauth "github.com/Network-Detection-and-Response/backend/internal/auth"
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/legal"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +20,7 @@ var (
 	ErrLoginConflict      = errors.New("login conflict")
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrUserInactive       = errors.New("user inactive")
+	ErrLegalUnavailable   = errors.New("legal acceptance unavailable")
 )
 
 // UserStore persists users and sessions.
@@ -30,9 +33,32 @@ type UserStore interface {
 	RevokeSession(ctx context.Context, sessionID uuid.UUID, revokedAt time.Time) error
 }
 
+// OrgProvisioner creates a personal organization atomically with the user.
+type OrgProvisioner interface {
+	WithinTx(ctx context.Context, fn func(tx pgx.Tx) error) error
+	CreateUserTx(ctx context.Context, tx pgx.Tx, user domain.User) (domain.User, error)
+	EnsurePersonalOrganizationTx(ctx context.Context, tx pgx.Tx, user domain.User, now time.Time) (domain.Organization, domain.OrganizationMembership, error)
+	InsertSecurityAuditTx(ctx context.Context, tx pgx.Tx, e domain.SecurityAuditEntry) error
+}
+
+// RegisterAcceptance is the explicit user-agreement acceptance submitted at registration.
+type RegisterAcceptance struct {
+	AcceptedUserAgreement bool
+	UserAgreementVersion  string
+}
+
+// LegalGate validates and records mandatory legal acceptance.
+type LegalGate interface {
+	ValidateUserAgreement(ctx context.Context, accepted bool, version string) []appauth.FieldError
+	RecordUserAgreement(ctx context.Context, tx pgx.Tx, userID uuid.UUID, version, method string) error
+}
+
 // Service implements registration, login, logout and session resolution.
 type Service struct {
 	Store          UserStore
+	Orgs           OrgProvisioner // optional; when set, Register creates personal org transactionally
+	Legal          LegalGate      // required when RequireLegalAcceptance is true
+	RequireLegalAcceptance bool
 	SessionTTL     time.Duration
 	Now            func() time.Time
 	HashPassword   func(string) (string, error)
@@ -45,7 +71,7 @@ func NewService(store UserStore, sessionTTL time.Duration) *Service {
 	if sessionTTL <= 0 {
 		sessionTTL = 7 * 24 * time.Hour
 	}
-	return &Service{
+	svc := &Service{
 		Store:          store,
 		SessionTTL:     sessionTTL,
 		Now:            func() time.Time { return time.Now().UTC() },
@@ -53,6 +79,10 @@ func NewService(store UserStore, sessionTTL time.Duration) *Service {
 		VerifyPassword: appauth.VerifyPassword,
 		NewToken:       appauth.NewSessionToken,
 	}
+	if p, ok := store.(OrgProvisioner); ok {
+		svc.Orgs = p
+	}
+	return svc
 }
 
 // RegisterResult is returned after successful registration.
@@ -76,8 +106,16 @@ type SessionUser struct {
 }
 
 // Register creates a user and a new session. Validation errors are returned as []appauth.FieldError.
-func (s *Service) Register(ctx context.Context, name, nickname, login, password string) (RegisterResult, []appauth.FieldError, error) {
+func (s *Service) Register(ctx context.Context, name, nickname, login, password string, acceptance RegisterAcceptance) (RegisterResult, []appauth.FieldError, error) {
 	input, fieldErrs := appauth.ValidateRegister(name, nickname, login, password)
+	if s.RequireLegalAcceptance {
+		if s.Legal == nil {
+			return RegisterResult{}, nil, ErrLegalUnavailable
+		}
+		if legalErrs := s.Legal.ValidateUserAgreement(ctx, acceptance.AcceptedUserAgreement, acceptance.UserAgreementVersion); len(legalErrs) > 0 {
+			fieldErrs = append(fieldErrs, legalErrs...)
+		}
+	}
 	if len(fieldErrs) > 0 {
 		return RegisterResult{}, fieldErrs, ErrValidation
 	}
@@ -98,7 +136,49 @@ func (s *Service) Register(ctx context.Context, name, nickname, login, password 
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	created, err := s.Store.CreateUser(ctx, user)
+
+	var created domain.User
+	if s.Orgs != nil {
+		err = s.Orgs.WithinTx(ctx, func(tx pgx.Tx) error {
+			u, cerr := s.Orgs.CreateUserTx(ctx, tx, user)
+			if cerr != nil {
+				return cerr
+			}
+			created = u
+			org, _, oerr := s.Orgs.EnsurePersonalOrganizationTx(ctx, tx, created, now)
+			if oerr != nil {
+				return oerr
+			}
+			actor := created.ID
+			orgID := org.ID
+			if err := s.Orgs.InsertSecurityAuditTx(ctx, tx, domain.SecurityAuditEntry{
+				ID:             uuid.New(),
+				ActorUserID:    &actor,
+				OrganizationID: &orgID,
+				Action:         domain.AuditOrgCreated,
+				Metadata:       json.RawMessage(`{"source":"register"}`),
+				CreatedAt:      now,
+			}); err != nil {
+				return err
+			}
+			if s.RequireLegalAcceptance || acceptance.AcceptedUserAgreement {
+				if s.Legal == nil {
+					return ErrLegalUnavailable
+				}
+				return s.Legal.RecordUserAgreement(ctx, tx, created.ID, acceptance.UserAgreementVersion, legal.MethodRegistrationCheckbox)
+			}
+			return nil
+		})
+	} else {
+		created, err = s.Store.CreateUser(ctx, user)
+		if err == nil && (s.RequireLegalAcceptance || acceptance.AcceptedUserAgreement) {
+			if s.Legal == nil {
+				err = ErrLegalUnavailable
+			} else {
+				err = s.Legal.RecordUserAgreement(ctx, nil, created.ID, acceptance.UserAgreementVersion, legal.MethodRegistrationCheckbox)
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, postgres.ErrLoginTaken) {
 			return RegisterResult{}, []appauth.FieldError{{
@@ -141,6 +221,13 @@ func (s *Service) Login(ctx context.Context, login, password string) (LoginResul
 	}
 
 	now := s.Now()
+	// Ensure legacy users get a personal org if migration did not cover them.
+	if s.Orgs != nil {
+		_ = s.Orgs.WithinTx(ctx, func(tx pgx.Tx) error {
+			_, _, err := s.Orgs.EnsurePersonalOrganizationTx(ctx, tx, user, now)
+			return err
+		})
+	}
 	raw, expires, err := s.createSession(ctx, user.ID, now)
 	if err != nil {
 		return LoginResult{}, nil, err

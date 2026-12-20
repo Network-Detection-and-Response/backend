@@ -9,6 +9,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/Network-Detection-and-Response/backend/internal/timewindow"
+	"github.com/google/uuid"
 )
 
 // Store loads topology snapshot data.
@@ -25,6 +26,7 @@ type Limits struct {
 
 // Query is the API-facing topology request.
 type Query struct {
+	OrganizationID uuid.UUID
 	// Window is a named duration ("15m","1h","6h","24h","7d") or "all".
 	// Empty uses Limits.DefaultWindow.
 	Window   string
@@ -149,11 +151,15 @@ func (s *Service) Get(ctx context.Context, q Query) (Graph, error) {
 		windowLabel = "all"
 	}
 
+	if q.OrganizationID == uuid.Nil {
+		return Graph{}, fmt.Errorf("organization_id is required")
+	}
 	snap, err := s.store.TopologySnapshot(ctx, postgres.TopologyQuery{
-		AttackSince: attackSince,
-		ActiveSince: activeSince,
-		MaxNodes:    maxNodes,
-		MaxEdges:    maxEdges,
+		OrganizationID: q.OrganizationID,
+		AttackSince:    attackSince,
+		ActiveSince:    activeSince,
+		MaxNodes:       maxNodes,
+		MaxEdges:       maxEdges,
 	})
 	if err != nil {
 		return Graph{}, err
@@ -162,8 +168,8 @@ func (s *Service) Get(ctx context.Context, q Query) (Graph, error) {
 	compromised := map[string]struct{}{}
 	attackedEdges := map[string]struct{}{}
 	for _, p := range snap.Pairs {
-		srcID := domain.MakeNodeID(p.SrcMAC, p.SrcIP)
-		dstID := domain.MakeNodeID(p.DstMAC, p.DstIP)
+		srcID := domain.MakeOrgNodeID(q.OrganizationID, p.SrcMAC, p.SrcIP)
+		dstID := domain.MakeOrgNodeID(q.OrganizationID, p.DstMAC, p.DstIP)
 		compromised[srcID] = struct{}{}
 		compromised[dstID] = struct{}{}
 		attackedEdges[edgeKey(srcID, dstID)] = struct{}{}

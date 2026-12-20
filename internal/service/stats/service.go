@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/google/uuid"
 )
 
 var (
@@ -15,8 +16,8 @@ var (
 
 // Store loads overview and timeseries aggregates.
 type Store interface {
-	LoadOverviewStats(ctx context.Context, since time.Time) (postgres.OverviewStats, error)
-	LoadMinuteBuckets(ctx context.Context, since, until time.Time) ([]postgres.MinuteBucket, error)
+	LoadOverviewStatsByOrg(ctx context.Context, orgID uuid.UUID, since time.Time) (postgres.OverviewStats, error)
+	LoadMinuteBucketsByOrg(ctx context.Context, orgID uuid.UUID, since, until time.Time) ([]postgres.MinuteBucket, error)
 }
 
 // Overview is the API response model for /stats/overview.
@@ -90,7 +91,10 @@ func NewServiceWithClock(store Store, now func() time.Time) *Service {
 }
 
 // Overview returns aggregates for period (default 24h). Supported: 1h, 24h, 7d, or Go duration.
-func (s *Service) Overview(ctx context.Context, period string) (Overview, error) {
+func (s *Service) Overview(ctx context.Context, orgID uuid.UUID, period string) (Overview, error) {
+	if orgID == uuid.Nil {
+		return Overview{}, fmt.Errorf("%w: organization_id is required", ErrValidation)
+	}
 	period = strings.TrimSpace(period)
 	if period == "" {
 		period = "24h"
@@ -100,7 +104,7 @@ func (s *Service) Overview(ctx context.Context, period string) (Overview, error)
 		return Overview{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
 	}
 	since := s.now().UTC().Add(-dur)
-	raw, err := s.store.LoadOverviewStats(ctx, since)
+	raw, err := s.store.LoadOverviewStatsByOrg(ctx, orgID, since)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -141,12 +145,15 @@ func (s *Service) Overview(ctx context.Context, period string) (Overview, error)
 
 // TimeseriesLastHour returns 60 UTC minute buckets for the last hour (inclusive of current minute).
 // Minutes without flows are present with zero counters — values are never invented beyond gap-fill zeros.
-func (s *Service) TimeseriesLastHour(ctx context.Context) (Timeseries, error) {
+func (s *Service) TimeseriesLastHour(ctx context.Context, orgID uuid.UUID) (Timeseries, error) {
+	if orgID == uuid.Nil {
+		return Timeseries{}, fmt.Errorf("%w: organization_id is required", ErrValidation)
+	}
 	now := s.now().UTC()
 	untilExclusive := now.Truncate(time.Minute).Add(time.Minute)
 	first := untilExclusive.Add(-60 * time.Minute) // 60 minutes: [first, untilExclusive)
 
-	raw, err := s.store.LoadMinuteBuckets(ctx, first, untilExclusive)
+	raw, err := s.store.LoadMinuteBucketsByOrg(ctx, orgID, first, untilExclusive)
 	if err != nil {
 		return Timeseries{}, err
 	}

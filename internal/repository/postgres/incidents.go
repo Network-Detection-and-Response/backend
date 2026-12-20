@@ -20,12 +20,13 @@ var ErrIncidentFlowDuplicate = errors.New("incident already exists for flow_id")
 
 // IncidentListFilter holds validated list query parameters.
 type IncidentListFilter struct {
-	Page     int
-	PageSize int
-	Severity *string
-	Status   *string
-	Since    *time.Time
-	Until    *time.Time
+	OrganizationID uuid.UUID
+	Page           int
+	PageSize       int
+	Severity       *string
+	Status         *string
+	Since          *time.Time
+	Until          *time.Time
 }
 
 type execer interface {
@@ -35,7 +36,7 @@ type execer interface {
 // incidentSelectColumns selects incident fields plus optional linked flow via LEFT JOIN.
 // Alias `i` = incidents, `f` = network_flows. One query — no N+1.
 const incidentSelectColumns = `
-i.id, i.flow_id, i.created_at, i.src_ip, i.src_mac::text, i.dst_ip, i.dst_mac::text,
+i.id, i.flow_id, i.organization_id, i.device_id, i.created_at, i.src_ip, i.src_mac::text, i.dst_ip, i.dst_mac::text,
 i.attack_class, i.severity, i.status, i.ml_confidence,
 i.agent_verdict, i.recommended_action, i.context_summary,
 f.sensor_id, f.observed_at, f.src_port, f.dst_port, f.protocol,
@@ -69,16 +70,16 @@ func (s *Store) InsertIncident(ctx context.Context, tx pgx.Tx, inc domain.Incide
 
 	const q = `
 INSERT INTO incidents (
-    id, flow_id, created_at, src_ip, src_mac, dst_ip, dst_mac,
+    id, flow_id, organization_id, device_id, created_at, src_ip, src_mac, dst_ip, dst_mac,
     attack_class, severity, status, ml_confidence,
     agent_verdict, recommended_action, context_summary
 ) VALUES (
-    $1,$2,COALESCE($3::timestamptz, now()),$4,$5,$6,$7,
-    $8,$9,$10,$11,
-    $12,$13,$14
+    $1,$2,$3,$4,COALESCE($5::timestamptz, now()),$6,$7,$8,$9,
+    $10,$11,$12,$13,
+    $14,$15,$16
 )`
 	_, err := ex.Exec(ctx, q,
-		inc.ID, inc.FlowID, createdAt,
+		inc.ID, inc.FlowID, inc.OrganizationID, inc.DeviceID, createdAt,
 		inc.SrcIP, inc.SrcMAC, inc.DstIP, inc.DstMAC,
 		inc.AttackClass, inc.Severity, status, inc.MLConfidence,
 		inc.AgentVerdict, inc.RecommendedAction, summary,
@@ -130,7 +131,7 @@ func scanIncidentRow(scan func(dest ...any) error) (domain.Incident, error) {
 		tcpSyn, tcpAck, tcpRst                             *int64
 	)
 	err := scan(
-		&inc.ID, &inc.FlowID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
+		&inc.ID, &inc.FlowID, &inc.OrganizationID, &inc.DeviceID, &inc.CreatedAt, &inc.SrcIP, &srcMAC, &inc.DstIP, &dstMAC,
 		&inc.AttackClass, &inc.Severity, &inc.Status, &inc.MLConfidence,
 		&inc.AgentVerdict, &inc.RecommendedAction, &inc.ContextSummary,
 		&sensorID, &observedAt, &srcPort, &dstPort, &protocol,
@@ -175,6 +176,19 @@ func (s *Store) GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incid
 WHERE i.id = $1`
 	inc, err := scanIncidentRow(func(dest ...any) error {
 		return s.pool.QueryRow(ctx, q, id).Scan(dest...)
+	})
+	if err != nil {
+		return domain.Incident{}, err
+	}
+	return inc, nil
+}
+
+// GetIncidentByOrgAndID returns an incident only when it belongs to organizationID.
+func (s *Store) GetIncidentByOrgAndID(ctx context.Context, orgID, id uuid.UUID) (domain.Incident, error) {
+	q := `SELECT ` + incidentSelectColumns + incidentFromJoin + `
+WHERE i.id = $1 AND i.organization_id = $2`
+	inc, err := scanIncidentRow(func(dest ...any) error {
+		return s.pool.QueryRow(ctx, q, id, orgID).Scan(dest...)
 	})
 	if err != nil {
 		return domain.Incident{}, err
@@ -242,12 +256,29 @@ RETURNING id`
 	return s.GetIncidentByID(ctx, updatedID)
 }
 
+// UpdateIncidentStatusInOrg updates status only within the caller's organization.
+func (s *Store) UpdateIncidentStatusInOrg(ctx context.Context, orgID, id uuid.UUID, status string) (domain.Incident, error) {
+	const q = `
+UPDATE incidents SET status = $3
+WHERE id = $1 AND organization_id = $2
+RETURNING id`
+	var updatedID uuid.UUID
+	err := s.pool.QueryRow(ctx, q, id, orgID, status).Scan(&updatedID)
+	if err != nil {
+		return domain.Incident{}, err
+	}
+	return s.GetIncidentByOrgAndID(ctx, orgID, updatedID)
+}
+
 func buildIncidentWhere(f IncidentListFilter) (string, []any) {
 	var parts []string
 	var args []any
 	add := func(expr string, v any) {
 		args = append(args, v)
 		parts = append(parts, fmt.Sprintf(expr, len(args)))
+	}
+	if f.OrganizationID != uuid.Nil {
+		add("i.organization_id = $%d", f.OrganizationID)
 	}
 	if f.Severity != nil {
 		add("i.severity = $%d", *f.Severity)

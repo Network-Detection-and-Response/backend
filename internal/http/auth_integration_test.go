@@ -19,6 +19,8 @@ import (
 	httpapi "github.com/Network-Detection-and-Response/backend/internal/http"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
+	legalsvc "github.com/Network-Detection-and-Response/backend/internal/service/legal"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 )
 
 func authTestDB(t *testing.T) (*postgres.Store, func()) {
@@ -35,6 +37,7 @@ func authTestDB(t *testing.T) (*postgres.Store, func()) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
+	unlock := testdb.Hold(t, pool)
 
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
@@ -44,12 +47,20 @@ func authTestDB(t *testing.T) (*postgres.Store, func()) {
 	migrations := filepath.Join(root, "migrations")
 	cmd := exec.Command("goose", "-dir", migrations, "postgres", url, "up")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		unlock()
 		pool.Close()
+		outStr := string(out)
+		if strings.Contains(outStr, "already exists") || strings.Contains(outStr, "duplicate key") {
+			t.Skipf("goose up: database schema conflict (reset migrations or DATABASE_URL): %v\n%s", err, outStr)
+		}
 		t.Fatalf("goose up: %v\n%s", err, out)
 	}
 
 	store := postgres.NewStore(pool)
-	return store, func() { pool.Close() }
+	return store, func() {
+		unlock()
+		pool.Close()
+	}
 }
 
 func authRouter(t *testing.T, store *postgres.Store, registerLimit, loginLimit int) http.Handler {
@@ -66,11 +77,19 @@ func authRouter(t *testing.T, store *postgres.Store, registerLimit, loginLimit i
 		AuthRateLimitLogin:    loginLimit,
 		AuthRateLimitWindow:   time.Minute,
 	}
+	legalSvc := legalsvc.NewService(store)
+	if err := legalSvc.Sync(context.Background()); err != nil {
+		t.Fatalf("legal sync: %v", err)
+	}
+	authSvc := authsvc.NewService(store, cfg.SessionTTL)
+	authSvc.Legal = legalSvc
+	authSvc.RequireLegalAcceptance = true
 	return httpapi.NewRouter(httpapi.Dependencies{
 		Config:       cfg,
 		DB:           dbOK{},
 		FlowEnqueuer: &memQueue{},
-		AuthService:  authsvc.NewService(store, cfg.SessionTTL),
+		AuthService:  authSvc,
+		LegalService: legalSvc,
 	})
 }
 
@@ -99,12 +118,7 @@ func TestAuthIntegrationRegisterLoginMeLogout(t *testing.T) {
 	r := authRouter(t, store, 50, 50)
 
 	login := uniqueLogin("alice")
-	body := map[string]string{
-		"name":     "Alice",
-		"nickname": "Ali",
-		"login":    login,
-		"password": "password-15chars",
-	}
+	body := registerPayload("Alice", "Ali", login, "password-15chars")
 	raw, _ := json.Marshal(body)
 	req := withOrigin(httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(raw)))
 	w := httptest.NewRecorder()
@@ -125,9 +139,7 @@ func TestAuthIntegrationRegisterLoginMeLogout(t *testing.T) {
 	}
 
 	// Case-variant login
-	body2 := map[string]string{
-		"name": "Bob", "nickname": "Bob", "login": strings.ToUpper(login), "password": "password-15chars",
-	}
+	body2 := registerPayload("Bob", "Bob", strings.ToUpper(login), "password-15chars")
 	raw2, _ := json.Marshal(body2)
 	w3 := httptest.NewRecorder()
 	r.ServeHTTP(w3, withOrigin(httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(raw2))))
@@ -225,11 +237,16 @@ func TestAuthIntegrationExpiredSession(t *testing.T) {
 	store, cleanup := authTestDB(t)
 	defer cleanup()
 
+	legalSvc := legalsvc.NewService(store)
+	if err := legalSvc.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	svc := authsvc.NewService(store, time.Millisecond)
+	svc.Legal = legalSvc
 	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	svc.Now = func() time.Time { return fixed }
 
-	reg, _, err := svc.Register(context.Background(), "Eve", "Eve", uniqueLogin("eve"), "password-15chars")
+	reg, _, err := svc.Register(context.Background(), "Eve", "Eve", uniqueLogin("eve"), "password-15chars", testRegisterAcceptance())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,9 +263,7 @@ func TestAuthIntegrationRateLimit(t *testing.T) {
 
 	var saw429 bool
 	for i := 0; i < 5; i++ {
-		body, _ := json.Marshal(map[string]string{
-			"name": "R", "nickname": "Rr", "login": uniqueLogin("rl"), "password": "password-15chars",
-		})
+		body, _ := json.Marshal(registerPayload("R", "Rr", uniqueLogin("rl"), "password-15chars"))
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, withOrigin(httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(body))))
 		if w.Code == http.StatusTooManyRequests {

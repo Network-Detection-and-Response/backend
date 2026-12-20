@@ -15,6 +15,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var testOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000099")
+
+func withTestOrg(job BatchJob) BatchJob {
+	if job.OrganizationID == uuid.Nil {
+		job.OrganizationID = testOrgID
+	}
+	for i := range job.Flows {
+		if job.Flows[i].OrganizationID == uuid.Nil {
+			job.Flows[i].OrganizationID = job.OrganizationID
+		}
+	}
+	return job
+}
+
 type mockStore struct {
 	failInsert      bool
 	failIncident    bool
@@ -156,6 +170,7 @@ func TestServiceProcessBatchPersistsTopology(t *testing.T) {
 			TotalPackets: 2, TotalBytes: 100,
 		}},
 	}
+	job = withTestOrg(job)
 	if err := svc.ProcessBatch(context.Background(), job); err != nil {
 		t.Fatalf("ProcessBatch: %v", err)
 	}
@@ -168,9 +183,10 @@ func TestServiceProcessBatchPersistsTopology(t *testing.T) {
 	if len(store.edges) != 1 {
 		t.Fatalf("edges=%d", len(store.edges))
 	}
+	wantDstID := domain.MakeOrgNodeID(testOrgID, nil, netip.MustParseAddr("10.0.0.5"))
 	foundIPOnly := false
 	for _, n := range store.nodes {
-		if n.ID == "ip:10.0.0.5" {
+		if n.ID == wantDstID {
 			foundIPOnly = true
 		}
 	}
@@ -410,7 +426,8 @@ type mockRealtime struct {
 	events []realtime.Event
 }
 
-func (m *mockRealtime) Publish(evt realtime.Event) {
+func (m *mockRealtime) PublishToOrg(orgID uuid.UUID, evt realtime.Event) {
+	_ = orgID
 	m.events = append(m.events, evt)
 }
 
@@ -654,20 +671,21 @@ func TestAggregateTopologySkipsUnspecifiedAddrs(t *testing.T) {
 	store := &mockStore{}
 	svc := NewService(store, Options{})
 	now := time.Now().UTC()
-	if err := svc.ProcessBatch(context.Background(), BatchJob{
+	if err := svc.ProcessBatch(context.Background(), withTestOrg(BatchJob{
 		BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
 		Flows: []domain.Flow{{
 			ID: uuid.New(), BatchID: uuid.New(), SensorID: "s1", ObservedAt: now,
 			SrcIP: netip.MustParseAddr("0.0.0.0"), DstIP: netip.MustParseAddr("10.0.0.1"),
 			Protocol: "UDP", TotalPackets: 1, TotalBytes: 40,
 		}},
-	}); err != nil {
+	})); err != nil {
 		t.Fatalf("ProcessBatch: %v", err)
 	}
 	if len(store.flows) != 1 {
 		t.Fatalf("flow must still persist, got %d", len(store.flows))
 	}
-	if len(store.nodes) != 1 || store.nodes[0].ID != "ip:10.0.0.1" {
+	wantNodeID := domain.MakeOrgNodeID(testOrgID, nil, netip.MustParseAddr("10.0.0.1"))
+	if len(store.nodes) != 1 || store.nodes[0].ID != wantNodeID {
 		t.Fatalf("nodes=%v", store.nodes)
 	}
 	if len(store.edges) != 0 {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
+	legalsvc "github.com/Network-Detection-and-Response/backend/internal/service/legal"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/gin-gonic/gin"
 )
@@ -16,6 +17,12 @@ import (
 // Telegram handles account↔Telegram linking endpoints.
 type Telegram struct {
 	Service *telegramsvc.Service
+	Legal   *legalsvc.Service
+}
+
+type linkTokenRequest struct {
+	AcceptedPersonalDataConsent bool   `json:"accepted_personal_data_consent"`
+	PersonalDataConsentVersion  string `json:"personal_data_consent_version"`
 }
 
 type linkTokenDTO struct {
@@ -52,6 +59,36 @@ func (h *Telegram) CreateLinkToken(c *gin.Context) {
 	userID, ok := middleware.UserIDFromContext(c)
 	if !ok {
 		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
+
+	if h.Legal == nil {
+		response.WriteError(c, http.StatusInternalServerError, response.CodeInternal,
+			"Не удалось проверить согласие на обработку персональных данных")
+		return
+	}
+	var req linkTokenRequest
+	_ = c.ShouldBindJSON(&req)
+	if err := h.Legal.ValidateAndRecordConsent(
+		c.Request.Context(),
+		userID,
+		req.AcceptedPersonalDataConsent,
+		req.PersonalDataConsentVersion,
+	); err != nil {
+		switch {
+		case errors.Is(err, legalsvc.ErrAcceptanceRequired):
+			response.WriteError(c, http.StatusForbidden, response.CodeValidation,
+				"Для подключения Telegram необходимо отдельное согласие на обработку персональных данных")
+		case errors.Is(err, legalsvc.ErrOutdatedVersion):
+			response.WriteError(c, http.StatusBadRequest, response.CodeValidation,
+				"Указана устаревшая редакция согласия на обработку персональных данных")
+		case errors.Is(err, legalsvc.ErrUnknownVersion):
+			response.WriteError(c, http.StatusBadRequest, response.CodeValidation,
+				"Указана неизвестная редакция согласия на обработку персональных данных")
+		default:
+			response.WriteError(c, http.StatusInternalServerError, response.CodeInternal,
+				"Не удалось проверить согласие на обработку персональных данных")
+		}
 		return
 	}
 

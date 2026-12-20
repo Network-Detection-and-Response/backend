@@ -9,6 +9,7 @@ import (
 	appauth "github.com/Network-Detection-and-Response/backend/internal/auth"
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	legalsvc "github.com/Network-Detection-and-Response/backend/internal/service/legal"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -78,8 +79,19 @@ func (m *memStore) RevokeSession(ctx context.Context, sessionID uuid.UUID, revok
 	return nil
 }
 
+func testAcceptance() RegisterAcceptance {
+	ok, version := legalsvc.MustCurrentRegisterAcceptance()
+	return RegisterAcceptance{AcceptedUserAgreement: ok, UserAgreementVersion: version}
+}
+
 func testService(store *memStore) *Service {
 	svc := NewService(store, time.Hour)
+	ls := legalsvc.NewService(legalsvc.NewMemoryStore())
+	if err := ls.Sync(context.Background()); err != nil {
+		panic(err)
+	}
+	svc.Legal = ls
+	svc.RequireLegalAcceptance = true
 	svc.Now = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }
 	svc.HashPassword = func(p string) (string, error) { return "hash:" + p, nil }
 	svc.VerifyPassword = func(password, encodedHash string) error {
@@ -99,7 +111,7 @@ func testService(store *memStore) *Service {
 
 func TestRegisterValidation(t *testing.T) {
 	svc := testService(newMem())
-	_, errs, err := svc.Register(context.Background(), "", "n", "ab", "short")
+	_, errs, err := svc.Register(context.Background(), "", "n", "ab", "short", testAcceptance())
 	if !errors.Is(err, ErrValidation) || len(errs) == 0 {
 		t.Fatalf("want validation, got err=%v errs=%v", err, errs)
 	}
@@ -110,7 +122,7 @@ func TestRegisterAndLoginAndLogout(t *testing.T) {
 	svc := testService(store)
 	ctx := context.Background()
 
-	reg, _, err := svc.Register(ctx, "Name", "Nick", "UserOne", "password-15chars")
+	reg, _, err := svc.Register(ctx, "Name", "Nick", "UserOne", "password-15chars", testAcceptance())
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -121,7 +133,7 @@ func TestRegisterAndLoginAndLogout(t *testing.T) {
 		t.Fatal("missing session token")
 	}
 
-	_, fieldErrs, err := svc.Register(ctx, "Name", "Nick", "USERONE", "password-15chars")
+	_, fieldErrs, err := svc.Register(ctx, "Name", "Nick", "USERONE", "password-15chars", testAcceptance())
 	if !errors.Is(err, ErrLoginConflict) || len(fieldErrs) == 0 {
 		t.Fatalf("expected conflict, got err=%v fields=%v", err, fieldErrs)
 	}
@@ -156,7 +168,7 @@ func TestExpiredAndForeignSession(t *testing.T) {
 	store := newMem()
 	svc := testService(store)
 	ctx := context.Background()
-	reg, _, err := svc.Register(ctx, "Name", "Nick", "alice", "password-15chars")
+	reg, _, err := svc.Register(ctx, "Name", "Nick", "alice", "password-15chars", testAcceptance())
 	if err != nil {
 		t.Fatal(err)
 	}

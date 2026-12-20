@@ -11,14 +11,26 @@ import (
 )
 
 // ListDeliveryRecipientCandidates returns active users with a Telegram link.
-// Missing settings rows are filled with Stage 3.1 product defaults.
+// Deprecated for multi-tenant: use ListDeliveryRecipientCandidatesInOrg.
 func (s *Store) ListDeliveryRecipientCandidates(ctx context.Context, tx pgx.Tx) ([]domain.DeliveryRecipientCandidate, error) {
+	return s.ListDeliveryRecipientCandidatesInOrg(ctx, tx, uuid.Nil)
+}
+
+// ListDeliveryRecipientCandidatesInOrg returns linked users who are active members of organizationID.
+func (s *Store) ListDeliveryRecipientCandidatesInOrg(ctx context.Context, tx pgx.Tx, organizationID uuid.UUID) ([]domain.DeliveryRecipientCandidate, error) {
+	if organizationID == uuid.Nil {
+		return nil, fmt.Errorf("organization_id is required")
+	}
 	const q = `
 SELECT u.id,
        l.telegram_chat_id,
        COALESCE(s.telegram_enabled, TRUE) AS telegram_enabled,
        COALESCE(s.min_severity, 'HIGH') AS min_severity
 FROM users u
+INNER JOIN organization_memberships m
+        ON m.user_id = u.id
+       AND m.organization_id = $1
+       AND m.status = 'active'
 INNER JOIN user_telegram_links l ON l.user_id = u.id
 LEFT JOIN user_notification_settings s ON s.user_id = u.id
 WHERE u.is_active = TRUE
@@ -28,9 +40,9 @@ WHERE u.is_active = TRUE
 	var rows pgx.Rows
 	var err error
 	if tx != nil {
-		rows, err = tx.Query(ctx, q)
+		rows, err = tx.Query(ctx, q, organizationID)
 	} else {
-		rows, err = s.pool.Query(ctx, q)
+		rows, err = s.pool.Query(ctx, q, organizationID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list delivery candidates: %w", err)

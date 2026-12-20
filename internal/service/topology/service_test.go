@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var testOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000099")
+
 type memTopo struct {
 	nodes []domain.Node
 	edges []domain.Edge
@@ -72,15 +74,17 @@ func defaultLimits() topology.Limits {
 
 func TestTopologyMarksCompromisedAndUnderAttack(t *testing.T) {
 	srcMAC := "00:1A:2B:3C:4D:5E"
-	srcID := domain.MakeNodeID(&srcMAC, netip.MustParseAddr("192.168.1.50"))
-	dstID := domain.MakeNodeID(nil, netip.MustParseAddr("10.0.0.5"))
+	srcIP := netip.MustParseAddr("192.168.1.50")
+	dstIP := netip.MustParseAddr("10.0.0.5")
+	srcID := domain.MakeOrgNodeID(testOrgID, &srcMAC, srcIP)
+	dstID := domain.MakeOrgNodeID(testOrgID, nil, dstIP)
 	edgeID := uuid.New()
 	now := time.Now().UTC()
 
 	store := &memTopo{
 		nodes: []domain.Node{
-			{ID: srcID, MACAddress: &srcMAC, IPAddress: netip.MustParseAddr("192.168.1.50"), DeviceType: "unknown", LastSeen: now},
-			{ID: dstID, IPAddress: netip.MustParseAddr("10.0.0.5"), DeviceType: "unknown", LastSeen: now},
+			{ID: srcID, MACAddress: &srcMAC, IPAddress: srcIP, DeviceType: "unknown", LastSeen: now},
+			{ID: dstID, IPAddress: dstIP, DeviceType: "unknown", LastSeen: now},
 		},
 		edges: []domain.Edge{
 			{ID: edgeID, SourceNodeID: srcID, TargetNodeID: dstID, Protocol: "TCP", TotalBytes: 35000, LastSeen: now},
@@ -91,7 +95,7 @@ func TestTopologyMarksCompromisedAndUnderAttack(t *testing.T) {
 		}},
 	}
 	svc := topology.NewService(store, 15*time.Minute, defaultLimits())
-	g, err := svc.Get(context.Background(), topology.Query{})
+	g, err := svc.Get(context.Background(), topology.Query{OrganizationID: testOrgID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,12 +120,13 @@ func TestTopologyMarksCompromisedAndUnderAttack(t *testing.T) {
 }
 
 func TestTopologyEmptyWithoutAttacks(t *testing.T) {
+	ip := netip.MustParseAddr("1.1.1.1")
 	store := &memTopo{
-		nodes: []domain.Node{{ID: "ip:1.1.1.1", IPAddress: netip.MustParseAddr("1.1.1.1"), LastSeen: time.Now().UTC()}},
+		nodes: []domain.Node{{ID: domain.MakeOrgNodeID(testOrgID, nil, ip), IPAddress: ip, LastSeen: time.Now().UTC()}},
 		edges: []domain.Edge{},
 	}
 	svc := topology.NewService(store, time.Minute, defaultLimits())
-	g, err := svc.Get(context.Background(), topology.Query{})
+	g, err := svc.Get(context.Background(), topology.Query{OrganizationID: testOrgID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,14 +150,14 @@ func TestTopologyScaleScenarios(t *testing.T) {
 				b := byte(i % 256)
 				ip := netip.AddrFrom4([4]byte{10, 40, a, b})
 				nodes = append(nodes, domain.Node{
-					ID: domain.MakeNodeID(nil, ip), IPAddress: ip, LastSeen: now,
+					ID: domain.MakeOrgNodeID(testOrgID, nil, ip), IPAddress: ip, LastSeen: now,
 				})
 			}
 			store := &memTopo{nodes: nodes}
 			svc := topology.NewService(store, 15*time.Minute, topology.Limits{
 				MaxNodes: 500, MaxEdges: 1500, DefaultWindow: 15 * time.Minute,
 			})
-			g, err := svc.Get(context.Background(), topology.Query{Window: "all", MaxNodes: 500})
+			g, err := svc.Get(context.Background(), topology.Query{OrganizationID: testOrgID, Window: "all", MaxNodes: 500})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,7 +184,7 @@ func TestTopologyScaleScenarios(t *testing.T) {
 func TestTopologyIdempotentNodeIdentity(t *testing.T) {
 	now := time.Now().UTC()
 	ip := netip.MustParseAddr("10.1.1.1")
-	id := domain.MakeNodeID(nil, ip)
+	id := domain.MakeOrgNodeID(testOrgID, nil, ip)
 	store := &memTopo{
 		nodes: []domain.Node{
 			{ID: id, IPAddress: ip, LastSeen: now},
@@ -187,7 +192,7 @@ func TestTopologyIdempotentNodeIdentity(t *testing.T) {
 		},
 	}
 	svc := topology.NewService(store, time.Minute, defaultLimits())
-	g, err := svc.Get(context.Background(), topology.Query{Window: "all"})
+	g, err := svc.Get(context.Background(), topology.Query{OrganizationID: testOrgID, Window: "all"})
 	if err != nil {
 		t.Fatal(err)
 	}

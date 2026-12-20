@@ -193,16 +193,19 @@ func telegramTestRouter(t *testing.T, botUsername string) (http.Handler, *authsv
 		}
 		return appauth.ErrPasswordMismatch
 	}
+	legalSvc := attachMemoryLegal(t, authSvc)
 	tgSvc := telegramsvc.NewService(store, botUsername, cfg.TelegramLinkTokenTTL)
 	tgSvc.ConsumeInTx = store.consume
-	r := httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:          cfg,
 		DB:              dbOK{},
 		FlowEnqueuer:    &memQueue{},
 		AuthService:     authSvc,
+		LegalService:    legalSvc,
 		TelegramService: tgSvc,
-	})
-	return r, authSvc, store, tgSvc
+	}
+	wireTestHTTPBase(&deps)
+	return httpapi.NewRouter(deps), authSvc, store, tgSvc
 }
 
 func decodeData(t *testing.T, body []byte, dest any) {
@@ -233,9 +236,10 @@ func TestTelegramLinkTokenAuthorizedCreatesToken(t *testing.T) {
 	token := registerSession(t, authSvc)
 
 	req := withCSRFOrigin(withSessionCookie(
-		httptest.NewRequest(http.MethodPost, "/api/v1/telegram/link-token", bytes.NewReader(nil)),
+		httptest.NewRequest(http.MethodPost, "/api/v1/telegram/link-token", bytes.NewReader(testConsentBody())),
 		token,
 	))
+	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -273,9 +277,10 @@ func TestTelegramLinkTokenMissingUsername(t *testing.T) {
 	r, authSvc, _, _ := telegramTestRouter(t, "")
 	token := registerSession(t, authSvc)
 	req := withCSRFOrigin(withSessionCookie(
-		httptest.NewRequest(http.MethodPost, "/api/v1/telegram/link-token", nil),
+		httptest.NewRequest(http.MethodPost, "/api/v1/telegram/link-token", bytes.NewReader(testConsentBody())),
 		token,
 	))
+	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusServiceUnavailable {
@@ -311,7 +316,7 @@ func TestTelegramLinkStatusAndUnlinkCSRF(t *testing.T) {
 	}
 
 	// Seed a link for this user via consume
-	result, fieldErrs, err := authSvc.Register(context.Background(), "Other", "Other", uniqueLogin("ot"), "password-15chars")
+	result, fieldErrs, err := authSvc.Register(context.Background(), "Other", "Other", uniqueLogin("ot"), "password-15chars", testRegisterAcceptance())
 	if err != nil || len(fieldErrs) > 0 {
 		// reuse current session's user instead
 		_ = result
@@ -476,7 +481,7 @@ func TestTelegramNotificationSettingsGetPutAndCSRF(t *testing.T) {
 	}
 
 	// Isolation: second user keeps defaults and cannot see first user's persisted values via own GET.
-	reg2, fieldErrs, err := authSvc.Register(context.Background(), "Tester2", "Test2", uniqueLogin("set2"), "password-15chars")
+	reg2, fieldErrs, err := authSvc.Register(context.Background(), "Tester2", "Test2", uniqueLogin("set2"), "password-15chars", testRegisterAcceptance())
 	if err != nil || len(fieldErrs) > 0 {
 		t.Fatalf("register second user: err=%v fields=%v", err, fieldErrs)
 	}

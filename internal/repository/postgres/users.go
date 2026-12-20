@@ -16,11 +16,16 @@ var ErrLoginTaken = errors.New("login already taken")
 
 // CreateUser inserts a new user row.
 func (s *Store) CreateUser(ctx context.Context, user domain.User) (domain.User, error) {
+	return s.CreateUserTx(ctx, nil, user)
+}
+
+// CreateUserTx inserts a new user inside an optional transaction.
+func (s *Store) CreateUserTx(ctx context.Context, tx pgx.Tx, user domain.User) (domain.User, error) {
 	const q = `
 INSERT INTO users (id, name, nickname, login, login_normalized, password_hash, is_active, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING id, name, nickname, login, password_hash, is_active, created_at, updated_at`
-	row := s.pool.QueryRow(ctx, q,
+	row := querier(s, tx).QueryRow(ctx, q,
 		user.ID,
 		user.Name,
 		user.Nickname,

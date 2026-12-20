@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/gin-gonic/gin"
@@ -44,12 +45,18 @@ var incidentCSVHeader = []string{
 // ExportCSV handles GET /api/v1/incidents/export.
 // Query: severity, status, since, until (same semantics as list). Returns text/csv.
 func (h *Incidents) ExportCSV(c *gin.Context) {
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
 	result, err := h.Service.Export(c.Request.Context(), incidents.ListQuery{
-		Severity: c.Query("severity"),
-		Status:   c.Query("status"),
-		Window:   c.Query("window"),
-		Since:    c.Query("since"),
-		Until:    c.Query("until"),
+		OrganizationID: orgID,
+		Severity:       c.Query("severity"),
+		Status:         c.Query("status"),
+		Window:         c.Query("window"),
+		Since:          c.Query("since"),
+		Until:          c.Query("until"),
 	})
 	if err != nil {
 		if errors.Is(err, incidents.ErrValidation) {

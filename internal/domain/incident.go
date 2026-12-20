@@ -52,6 +52,8 @@ type IncidentFlow struct {
 type Incident struct {
 	ID                uuid.UUID
 	FlowID            *uuid.UUID
+	OrganizationID    uuid.UUID
+	DeviceID          *uuid.UUID
 	CreatedAt         time.Time
 	SrcIP             netip.Addr
 	SrcMAC            *string

@@ -12,9 +12,11 @@ func TestPublishDoesNotBlockSlowClient(t *testing.T) {
 	defer hub.Shutdown()
 
 	// Register a client without writePump so the buffer never drains.
+	orgID := uuid.MustParse("00000000-0000-4000-8000-000000000077")
 	c := &Client{
-		hub:  hub,
-		send: make(chan []byte, 1),
+		hub:            hub,
+		send:           make(chan []byte, 1),
+		OrganizationID: orgID,
 	}
 	if !hub.register(c) {
 		t.Fatal("register failed")
@@ -34,7 +36,7 @@ func TestPublishDoesNotBlockSlowClient(t *testing.T) {
 				t.Errorf("event: %v", err)
 				continue
 			}
-			hub.Publish(evt)
+			hub.PublishToOrg(orgID, evt)
 		}
 		close(done)
 	}()

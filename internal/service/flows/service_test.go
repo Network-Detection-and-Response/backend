@@ -10,14 +10,17 @@ import (
 	"github.com/google/uuid"
 )
 
+var testOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000099")
+
 type stubStore struct {
 	items []postgres.FlowListItem
 	total int64
 	err   error
 }
 
-func (s stubStore) ListRecentFlows(ctx context.Context, limit, offset int) ([]postgres.FlowListItem, int64, error) {
+func (s stubStore) ListRecentFlowsByOrg(ctx context.Context, orgID uuid.UUID, limit, offset int) ([]postgres.FlowListItem, int64, error) {
 	_ = ctx
+	_ = orgID
 	_ = limit
 	_ = offset
 	return s.items, s.total, s.err
@@ -26,13 +29,13 @@ func (s stubStore) ListRecentFlows(ctx context.Context, limit, offset int) ([]po
 func TestListDefaultsAndBounds(t *testing.T) {
 	svc := NewService(stubStore{})
 
-	if _, err := svc.List(context.Background(), ListQuery{Limit: 0, Offset: 0}); err != nil {
+	if _, err := svc.List(context.Background(), ListQuery{OrganizationID: testOrgID, Limit: 0, Offset: 0}); err != nil {
 		t.Fatalf("default limit: %v", err)
 	}
-	if _, err := svc.List(context.Background(), ListQuery{Limit: 201, Offset: 0}); err == nil {
+	if _, err := svc.List(context.Background(), ListQuery{OrganizationID: testOrgID, Limit: 201, Offset: 0}); err == nil {
 		t.Fatal("expected limit>200 validation error")
 	}
-	if _, err := svc.List(context.Background(), ListQuery{Limit: 50, Offset: -1}); err == nil {
+	if _, err := svc.List(context.Background(), ListQuery{OrganizationID: testOrgID, Limit: 50, Offset: -1}); err == nil {
 		t.Fatal("expected offset<0 validation error")
 	}
 }
@@ -56,7 +59,7 @@ func TestListMapsRows(t *testing.T) {
 		}},
 	})
 
-	res, err := svc.List(context.Background(), ListQuery{Limit: 50, Offset: 0})
+	res, err := svc.List(context.Background(), ListQuery{OrganizationID: testOrgID, Limit: 50, Offset: 0})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}

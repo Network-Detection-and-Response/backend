@@ -120,9 +120,12 @@ func (a *Agent) EvaluateFlow(flow domain.Flow, probabilities map[string]float64,
 // Flow enrichment is attached in-memory for Telegram/API preview; it is not a DB column.
 func (v Verdict) ToIncident(flow domain.Flow) domain.Incident {
 	fid := flow.ID
+	deviceID := flow.DeviceID
 	return domain.Incident{
 		ID:                uuid.New(),
 		FlowID:            &fid,
+		OrganizationID:    flow.OrganizationID,
+		DeviceID:          &deviceID,
 		CreatedAt:         time.Now().UTC(),
 		SrcIP:             flow.SrcIP,
 		SrcMAC:            flow.SrcMAC,

@@ -1,0 +1,34 @@
+{
+  "documents": [
+    {
+      "type": "user_agreement",
+      "slug": "terms",
+      "title": "Пользовательское соглашение",
+      "version": "1.0",
+      "effective_date": "2026-12-20",
+      "file": "documents/user_agreement.md",
+      "required_at_registration": true,
+      "requires_reacceptance": false
+    },
+    {
+      "type": "privacy_policy",
+      "slug": "privacy",
+      "title": "Политика обработки персональных данных",
+      "version": "1.0",
+      "effective_date": "2026-12-20",
+      "file": "documents/privacy_policy.md",
+      "required_at_registration": false,
+      "requires_reacceptance": false
+    },
+    {
+      "type": "personal_data_consent",
+      "slug": "personal-data-consent",
+      "title": "Согласие на обработку персональных данных",
+      "version": "1.0",
+      "effective_date": "2026-12-20",
+      "file": "documents/personal_data_consent.md",
+      "required_at_registration": false,
+      "requires_reacceptance": false
+    }
+  ]
+}

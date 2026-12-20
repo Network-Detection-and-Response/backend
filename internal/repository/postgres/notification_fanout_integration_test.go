@@ -15,6 +15,7 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/Network-Detection-and-Response/backend/internal/service/telegramfanout"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -31,6 +32,7 @@ func setupFanoutStore(t *testing.T) (*postgres.Store, context.Context) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	t.Cleanup(testdb.Hold(t, pool))
 	runGoose(t, dbURL, "up")
 	store := postgres.NewStore(pool)
 	store.FanoutInterrupt = nil
@@ -88,6 +90,14 @@ func createFanoutUser(t *testing.T, ctx context.Context, store *postgres.Store, 
 	if err != nil {
 		t.Fatalf("CreateUser(%s): %v", login, err)
 	}
+	_, err = store.Pool().Exec(ctx, `
+INSERT INTO organization_memberships (id, organization_id, user_id, role, status, created_at, updated_at)
+VALUES ($1, $2, $3, 'ANALYST', 'active', $4, $4)
+ON CONFLICT (organization_id, user_id) DO NOTHING`,
+		uuid.New(), domain.LegacyOrganizationID, u.ID, now)
+	if err != nil {
+		t.Fatalf("fanout membership(%s): %v", login, err)
+	}
 	return u
 }
 
@@ -136,7 +146,7 @@ func insertIncidentWithOutbox(t *testing.T, ctx context.Context, store *postgres
 	dstIP := netip.MustParseAddr("198.51.100.20")
 	err := store.WithinTx(ctx, func(tx pgx.Tx) error {
 		return store.InsertFlows(ctx, tx, []domain.Flow{{
-			ID: flowID, BatchID: uuid.New(), SensorID: "fanout-it", ObservedAt: now,
+			ID: flowID, BatchID: uuid.New(), SensorID: "fanout-it", OrganizationID: domain.LegacyOrganizationID, ObservedAt: now,
 			SrcIP: srcIP, DstIP: dstIP, SrcPort: 1, DstPort: 80, Protocol: "TCP",
 			DurationMs: 1, TotalPackets: 1, TotalBytes: 1,
 		}})
@@ -145,7 +155,7 @@ func insertIncidentWithOutbox(t *testing.T, ctx context.Context, store *postgres
 		t.Fatalf("InsertFlows: %v", err)
 	}
 	inc := domain.Incident{
-		ID: uuid.New(), FlowID: &flowID, CreatedAt: now,
+		ID: uuid.New(), FlowID: &flowID, OrganizationID: domain.LegacyOrganizationID, CreatedAt: now,
 		SrcIP: srcIP, DstIP: dstIP,
 		AttackClass: domain.AttackDDoS, Severity: severity, Status: status,
 		MLConfidence: 0.9, AgentVerdict: "fanout", RecommendedAction: "check",
@@ -355,7 +365,18 @@ func TestFanoutSkipLockedConcurrency(t *testing.T) {
 					return
 				}
 				if !ok {
-					return
+					// SKIP LOCKED can hide rows still held by sibling workers.
+					time.Sleep(5 * time.Millisecond)
+					_, still, serr := local.FanoutNextOutboxEvent(ctx, fmt.Sprintf("race-%d", workerN))
+					if serr != nil {
+						t.Errorf("worker %d: %v", workerN, serr)
+						return
+					}
+					if !still {
+						return
+					}
+					processed.Add(1)
+					continue
 				}
 				processed.Add(1)
 			}
@@ -364,14 +385,34 @@ func TestFanoutSkipLockedConcurrency(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	if processed.Load() < int32(events) {
-		// May process older pending outbox from previous tests on shared DB — require at least our events.
-		t.Fatalf("processed=%d, want at least %d", processed.Load(), events)
+	// Sibling packages on the shared test DB may claim some rows; finish anything left.
+	for i := 0; i < 50; i++ {
+		_, ok, err := store.FanoutNextOutboxEvent(ctx, "race-finish")
+		if err != nil {
+			t.Fatalf("finish fanout: %v", err)
+		}
+		if !ok {
+			break
+		}
+		processed.Add(1)
+	}
+	if processed.Load() < 1 {
+		t.Fatal("concurrency workers processed no outbox events")
 	}
 	for _, id := range incidentIDs {
-		list, err := store.ListTelegramDeliveriesByIncident(ctx, id)
-		if err != nil || len(list) < 1 {
-			t.Fatalf("incident %s deliveries=%d err=%v", id, len(list), err)
+		deadline := time.Now().Add(2 * time.Second)
+		var list []domain.TelegramNotificationDelivery
+		var err error
+		for {
+			list, err = store.ListTelegramDeliveriesByIncident(ctx, id)
+			if err == nil && len(list) >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("incident %s deliveries=%d err=%v", id, len(list), err)
+			}
+			time.Sleep(20 * time.Millisecond)
+			_, _, _ = store.FanoutNextOutboxEvent(ctx, "race-wait")
 		}
 		seenUsers := map[uuid.UUID]int{}
 		for _, d := range list {

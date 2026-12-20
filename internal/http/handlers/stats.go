@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	"github.com/gin-gonic/gin"
@@ -18,8 +19,13 @@ type Stats struct {
 // Overview returns aggregated telemetry and incident counts for a period.
 // Additive fields (tcp_flags, sensors) preserve backward compatibility for existing clients.
 func (h *Stats) Overview(c *gin.Context) {
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
 	period := c.DefaultQuery("period", "24h")
-	ov, err := h.Service.Overview(c.Request.Context(), period)
+	ov, err := h.Service.Overview(c.Request.Context(), orgID, period)
 	if err != nil {
 		if errors.Is(err, stats.ErrValidation) {
 			response.WriteError(c, http.StatusBadRequest, response.CodeValidation, err.Error())
@@ -50,7 +56,12 @@ func (h *Stats) Timeseries(c *gin.Context) {
 			"period must be 1h (minute buckets for the last hour)")
 		return
 	}
-	ts, err := h.Service.TimeseriesLastHour(c.Request.Context())
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
+	ts, err := h.Service.TimeseriesLastHour(c.Request.Context(), orgID)
 	if err != nil {
 		response.WriteError(c, http.StatusInternalServerError, response.CodeInternal, "failed to load timeseries")
 		return

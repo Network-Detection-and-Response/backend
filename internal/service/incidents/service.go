@@ -22,8 +22,8 @@ var (
 // Store is the persistence surface for incident queries.
 type Store interface {
 	ListIncidents(ctx context.Context, f postgres.IncidentListFilter) ([]domain.Incident, int64, error)
-	GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incident, error)
-	UpdateIncidentStatus(ctx context.Context, id uuid.UUID, status string) (domain.Incident, error)
+	GetIncidentByOrgAndID(ctx context.Context, orgID, id uuid.UUID) (domain.Incident, error)
+	UpdateIncidentStatusInOrg(ctx context.Context, orgID, id uuid.UUID, status string) (domain.Incident, error)
 }
 
 // Service implements incident read/update use cases.
@@ -46,10 +46,11 @@ func NewServiceWithClock(store Store, now func() time.Time) *Service {
 
 // ListQuery is a validated list request.
 type ListQuery struct {
-	Page     int
-	PageSize int
-	Severity string
-	Status   string
+	OrganizationID uuid.UUID
+	Page           int
+	PageSize       int
+	Severity       string
+	Status         string
 	// Window is a named range: 15m|1h|6h|24h|7d|all. Empty keeps legacy since/until behavior.
 	Window string
 	Since  string
@@ -83,7 +84,10 @@ func (s *Service) buildFilter(q ListQuery) (postgres.IncidentListFilter, int, in
 		pageSize = listPageSizeCap
 	}
 
-	f := postgres.IncidentListFilter{Page: page, PageSize: pageSize}
+	if q.OrganizationID == uuid.Nil {
+		return postgres.IncidentListFilter{}, 0, 0, fmt.Errorf("%w: organization_id is required", ErrValidation)
+	}
+	f := postgres.IncidentListFilter{OrganizationID: q.OrganizationID, Page: page, PageSize: pageSize}
 	if q.Severity != "" {
 		if _, ok := domain.ValidSeverities[q.Severity]; !ok {
 			return f, 0, 0, fmt.Errorf("%w: invalid severity", ErrValidation)
@@ -192,16 +196,16 @@ func (s *Service) Export(ctx context.Context, q ListQuery) (ExportResult, error)
 	return ExportResult{Items: all, Total: total, Truncated: false}, nil
 }
 
-func (s *Service) Get(ctx context.Context, id uuid.UUID) (domain.Incident, error) {
-	inc, err := s.store.GetIncidentByID(ctx, id)
+func (s *Service) Get(ctx context.Context, orgID, id uuid.UUID) (domain.Incident, error) {
+	inc, err := s.store.GetIncidentByOrgAndID(ctx, orgID, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Incident{}, ErrNotFound
 	}
 	return inc, err
 }
 
-func (s *Service) PatchStatus(ctx context.Context, id uuid.UUID, newStatus string) (domain.Incident, error) {
-	inc, err := s.store.GetIncidentByID(ctx, id)
+func (s *Service) PatchStatus(ctx context.Context, orgID, id uuid.UUID, newStatus string) (domain.Incident, error) {
+	inc, err := s.store.GetIncidentByOrgAndID(ctx, orgID, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Incident{}, ErrNotFound
 	}
@@ -214,7 +218,7 @@ func (s *Service) PatchStatus(ctx context.Context, id uuid.UUID, newStatus strin
 		}
 		return domain.Incident{}, fmt.Errorf("%w: %s", ErrConflict, err.Error())
 	}
-	updated, err := s.store.UpdateIncidentStatus(ctx, id, newStatus)
+	updated, err := s.store.UpdateIncidentStatusInOrg(ctx, orgID, id, newStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Incident{}, ErrNotFound
 	}

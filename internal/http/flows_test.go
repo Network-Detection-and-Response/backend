@@ -50,11 +50,13 @@ func testRouter(t *testing.T, q *memQueue, maxBody int64, maxFlows int) http.Han
 	if cfg.MaxFlowsPerBatch <= 0 {
 		cfg.MaxFlowsPerBatch = 500
 	}
-	return httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:       cfg,
 		FlowEnqueuer: q,
 		DB:           dbOK{},
-	})
+	}
+	wireTestHTTPBase(&deps)
+	return httpapi.NewRouter(deps)
 }
 
 func sampleBody() string {

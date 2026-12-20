@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	"github.com/gin-gonic/gin"
@@ -23,8 +24,14 @@ type Topology struct {
 //   - max_nodes: positive int capped by server max
 //   - max_edges: positive int capped by server max
 func (h *Topology) Get(c *gin.Context) {
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
 	q := topology.Query{
-		Window: strings.TrimSpace(c.Query("window")),
+		OrganizationID: orgID,
+		Window:         strings.TrimSpace(c.Query("window")),
 	}
 	if raw := strings.TrimSpace(c.Query("max_nodes")); raw != "" {
 		n, err := strconv.Atoi(raw)

@@ -87,11 +87,18 @@ type statsStore struct {
 	buckets []postgres.MinuteBucket
 }
 
-func (s *statsStore) LoadOverviewStats(ctx context.Context, since time.Time) (postgres.OverviewStats, error) {
+func (s *statsStore) LoadOverviewStatsByOrg(ctx context.Context, orgID uuid.UUID, since time.Time) (postgres.OverviewStats, error) {
+	_ = ctx
+	_ = orgID
+	_ = since
 	return s.out, nil
 }
 
-func (s *statsStore) LoadMinuteBuckets(ctx context.Context, since, until time.Time) ([]postgres.MinuteBucket, error) {
+func (s *statsStore) LoadMinuteBucketsByOrg(ctx context.Context, orgID uuid.UUID, since, until time.Time) ([]postgres.MinuteBucket, error) {
+	_ = ctx
+	_ = orgID
+	_ = since
+	_ = until
 	return s.buckets, nil
 }
 
@@ -99,9 +106,9 @@ func topologyStatsRouter(t *testing.T, topo *topoStore, st *statsStore) (http.Ha
 	t.Helper()
 	cfg := testAuthConfig()
 	authSvc := newTestAuthService(t)
-	return httpapi.NewRouter(httpapi.Dependencies{
-		Config: cfg,
-		DB:     dbOK{},
+	deps := httpapi.Dependencies{
+		Config:       cfg,
+		DB:           dbOK{},
 		FlowEnqueuer: &memQueue{},
 		TopologyService: topology.NewService(topo, cfg.AttackWindow, topology.Limits{
 			MaxNodes:      cfg.TopologyMaxNodes,
@@ -110,19 +117,23 @@ func topologyStatsRouter(t *testing.T, topo *topoStore, st *statsStore) (http.Ha
 		}),
 		StatsService: stats.NewService(st),
 		AuthService:  authSvc,
-	}), authSvc
+	}
+	wireTestHTTPBase(&deps)
+	return httpapi.NewRouter(deps), authSvc
 }
 
 func TestTopologyEndpointShape(t *testing.T) {
 	mac := "00:1A:2B:3C:4D:5E"
-	srcID := domain.MakeNodeID(&mac, netip.MustParseAddr("192.168.1.50"))
-	dstID := domain.MakeNodeID(nil, netip.MustParseAddr("10.0.0.5"))
+	srcIP := netip.MustParseAddr("192.168.1.50")
+	dstIP := netip.MustParseAddr("10.0.0.5")
+	srcID := domain.MakeOrgNodeID(testPersonalOrgID, &mac, srcIP)
+	dstID := domain.MakeOrgNodeID(testPersonalOrgID, nil, dstIP)
 	edgeID := uuid.New()
 	now := time.Now().UTC()
 	r, authSvc := topologyStatsRouter(t, &topoStore{
 		nodes: []domain.Node{
-			{ID: srcID, MACAddress: &mac, IPAddress: netip.MustParseAddr("192.168.1.50"), DeviceType: "unknown", LastSeen: now},
-			{ID: dstID, IPAddress: netip.MustParseAddr("10.0.0.5"), DeviceType: "unknown", LastSeen: now},
+			{ID: srcID, MACAddress: &mac, IPAddress: srcIP, DeviceType: "unknown", LastSeen: now},
+			{ID: dstID, IPAddress: dstIP, DeviceType: "unknown", LastSeen: now},
 		},
 		edges: []domain.Edge{{
 			ID: edgeID, SourceNodeID: srcID, TargetNodeID: dstID, Protocol: "TCP", TotalBytes: 35000,
@@ -176,7 +187,7 @@ func TestTopologyEndpointTruncatesLargeGraph(t *testing.T) {
 	for i := 0; i < 120; i++ {
 		ip := netip.MustParseAddr(fmt.Sprintf("10.50.0.%d", i+1))
 		nodes = append(nodes, domain.Node{
-			ID: domain.MakeNodeID(nil, ip), IPAddress: ip, DeviceType: "unknown", LastSeen: now,
+			ID: domain.MakeOrgNodeID(testPersonalOrgID, nil, ip), IPAddress: ip, DeviceType: "unknown", LastSeen: now,
 		})
 	}
 	r, authSvc := topologyStatsRouter(t, &topoStore{nodes: nodes}, &statsStore{})

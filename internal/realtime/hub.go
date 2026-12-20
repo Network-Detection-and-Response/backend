@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -90,10 +91,19 @@ func NewHub(cfg Config, log *slog.Logger) *Hub {
 	return h
 }
 
-// Publish marshals and fans out an event. Never blocks on a slow client;
-// full buffers drop that client's copy of the event.
+// Publish marshals and fans out an event to ALL clients.
+// Deprecated for multi-tenant: use PublishToOrg.
 func (h *Hub) Publish(evt Event) {
+	h.PublishToOrg(uuid.Nil, evt)
+}
+
+// PublishToOrg fans out an event only to clients bound to organizationID.
+// If organizationID is uuid.Nil, no clients receive the event (fail-closed).
+func (h *Hub) PublishToOrg(organizationID uuid.UUID, evt Event) {
 	if h == nil || h.closed.Load() {
+		return
+	}
+	if organizationID == uuid.Nil {
 		return
 	}
 	payload, err := json.Marshal(evt)
@@ -105,6 +115,9 @@ func (h *Hub) Publish(evt Event) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.clients {
+		if c.OrganizationID != organizationID {
+			continue
+		}
 		select {
 		case c.send <- payload:
 		default:
@@ -165,9 +178,14 @@ func (h *Hub) Shutdown() {
 }
 
 // ServeWS upgrades the HTTP connection and runs read/write pumps until disconnect.
-func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+// organizationID must come from trusted session+membership resolution (never client-chosen freely).
+func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, organizationID uuid.UUID) {
 	if h == nil || h.closed.Load() {
 		http.Error(w, "websocket unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if organizationID == uuid.Nil {
+		http.Error(w, "organization required", http.StatusForbidden)
 		return
 	}
 	conn, err := h.upgrader.Upgrade(w, r, nil)
@@ -176,9 +194,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := &Client{
-		hub:  h,
-		conn: conn,
-		send: make(chan []byte, h.cfg.ClientBuffer),
+		hub:            h,
+		conn:           conn,
+		send:           make(chan []byte, h.cfg.ClientBuffer),
+		OrganizationID: organizationID,
 	}
 	if !h.register(client) {
 		_ = conn.Close()

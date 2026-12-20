@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/gin-gonic/gin"
@@ -133,14 +134,20 @@ func (h *Incidents) List(c *gin.Context) {
 		return
 	}
 
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
 	result, err := h.Service.List(c.Request.Context(), incidents.ListQuery{
-		Page:     page,
-		PageSize: pageSize,
-		Severity: c.Query("severity"),
-		Status:   c.Query("status"),
-		Window:   c.Query("window"),
-		Since:    c.Query("since"),
-		Until:    c.Query("until"),
+		OrganizationID: orgID,
+		Page:           page,
+		PageSize:       pageSize,
+		Severity:       c.Query("severity"),
+		Status:         c.Query("status"),
+		Window:         c.Query("window"),
+		Since:          c.Query("since"),
+		Until:          c.Query("until"),
 	})
 	if err != nil {
 		if errors.Is(err, incidents.ErrValidation) {
@@ -170,7 +177,12 @@ func (h *Incidents) Get(c *gin.Context) {
 		response.WriteError(c, http.StatusBadRequest, response.CodeValidation, "incident id must be a UUID")
 		return
 	}
-	inc, err := h.Service.Get(c.Request.Context(), id)
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
+	inc, err := h.Service.Get(c.Request.Context(), orgID, id)
 	if err != nil {
 		if errors.Is(err, incidents.ErrNotFound) {
 			response.WriteError(c, http.StatusNotFound, response.CodeNotFound, "incident not found")
@@ -203,7 +215,17 @@ func (h *Incidents) Patch(c *gin.Context) {
 		return
 	}
 
-	inc, err := h.Service.PatchStatus(c.Request.Context(), id, req.Status)
+	orgID, ok := middleware.OrganizationIDFromContext(c)
+	if !ok {
+		response.WriteUnauthorized(c, "Требуется авторизация")
+		return
+	}
+	role, _ := middleware.OrgRoleFromContext(c)
+	if !domain.CanModifyIncidents(role) {
+		response.WriteError(c, http.StatusForbidden, "FORBIDDEN", "insufficient permissions")
+		return
+	}
+	inc, err := h.Service.PatchStatus(c.Request.Context(), orgID, id, req.Status)
 	if err != nil {
 		switch {
 		case errors.Is(err, incidents.ErrNotFound):

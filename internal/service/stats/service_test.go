@@ -9,7 +9,10 @@ import (
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
+	"github.com/google/uuid"
 )
+
+var testOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000099")
 
 type memStats struct {
 	out       postgres.OverviewStats
@@ -18,14 +21,21 @@ type memStats struct {
 	bucketErr error
 }
 
-func (m *memStats) LoadOverviewStats(ctx context.Context, since time.Time) (postgres.OverviewStats, error) {
+func (m *memStats) LoadOverviewStatsByOrg(ctx context.Context, orgID uuid.UUID, since time.Time) (postgres.OverviewStats, error) {
+	_ = ctx
+	_ = orgID
+	_ = since
 	if m.err != nil {
 		return postgres.OverviewStats{}, m.err
 	}
 	return m.out, nil
 }
 
-func (m *memStats) LoadMinuteBuckets(ctx context.Context, since, until time.Time) ([]postgres.MinuteBucket, error) {
+func (m *memStats) LoadMinuteBucketsByOrg(ctx context.Context, orgID uuid.UUID, since, until time.Time) ([]postgres.MinuteBucket, error) {
+	_ = ctx
+	_ = orgID
+	_ = since
+	_ = until
 	if m.bucketErr != nil {
 		return nil, m.bucketErr
 	}
@@ -46,7 +56,7 @@ func TestOverviewDefaultPeriod(t *testing.T) {
 			FlowsLast5m: 3, Activity: "stale",
 		}},
 	}})
-	ov, err := svc.Overview(context.Background(), "")
+	ov, err := svc.Overview(context.Background(), testOrgID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +73,7 @@ func TestOverviewDefaultPeriod(t *testing.T) {
 
 func TestOverviewRejectsBadPeriod(t *testing.T) {
 	svc := stats.NewService(&memStats{})
-	_, err := svc.Overview(context.Background(), "yesterday")
+	_, err := svc.Overview(context.Background(), testOrgID, "yesterday")
 	if !errors.Is(err, stats.ErrValidation) {
 		t.Fatalf("err=%v", err)
 	}
@@ -78,7 +88,7 @@ func TestOverviewSupports7d(t *testing.T) {
 		Protocols: []postgres.ProtocolStat{},
 		Sensors:   []postgres.SensorActivity{},
 	}})
-	ov, err := svc.Overview(context.Background(), "7d")
+	ov, err := svc.Overview(context.Background(), testOrgID, "7d")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +108,7 @@ func TestTimeseriesLastHourFillsGaps(t *testing.T) {
 		},
 	}, func() time.Time { return fixed })
 
-	ts, err := s.TimeseriesLastHour(context.Background())
+	ts, err := s.TimeseriesLastHour(context.Background(), testOrgID)
 	if err != nil {
 		t.Fatal(err)
 	}

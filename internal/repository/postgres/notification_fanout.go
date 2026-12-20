@@ -50,7 +50,7 @@ func (s *Store) FanoutNextOutboxEvent(ctx context.Context, workerID string) (res
 			return ierr
 		}
 
-		candidates, lerr := s.ListDeliveryRecipientCandidates(ctx, tx)
+		candidates, lerr := s.ListDeliveryRecipientCandidatesInOrg(ctx, tx, inc.OrganizationID)
 		if lerr != nil {
 			return lerr
 		}

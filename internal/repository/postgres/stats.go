@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
+	"github.com/google/uuid"
 )
 
 // ProtocolStat is an aggregate for one protocol in the overview window.
@@ -52,7 +53,16 @@ type MinuteBucket struct {
 }
 
 // LoadOverviewStats aggregates flows/incidents since the given UTC time.
+// Deprecated for multi-tenant: use LoadOverviewStatsByOrg.
 func (s *Store) LoadOverviewStats(ctx context.Context, since time.Time) (OverviewStats, error) {
+	return s.LoadOverviewStatsByOrg(ctx, uuid.Nil, since)
+}
+
+// LoadOverviewStatsByOrg aggregates flows/incidents for one organization.
+func (s *Store) LoadOverviewStatsByOrg(ctx context.Context, orgID uuid.UUID, since time.Time) (OverviewStats, error) {
+	if orgID == uuid.Nil {
+		return OverviewStats{}, fmt.Errorf("organization_id is required")
+	}
 	since = since.UTC()
 	out := OverviewStats{
 		IncidentsBySeverity: map[string]int64{
@@ -69,7 +79,7 @@ func (s *Store) LoadOverviewStats(ctx context.Context, since time.Time) (Overvie
 SELECT COUNT(*), COALESCE(SUM(total_bytes), 0), COALESCE(SUM(total_packets), 0),
        COALESCE(SUM(tcp_syn), 0), COALESCE(SUM(tcp_ack), 0), COALESCE(SUM(tcp_rst), 0)
 FROM network_flows
-WHERE observed_at >= $1`, since).Scan(
+WHERE organization_id = $1 AND observed_at >= $2`, orgID, since).Scan(
 		&out.FlowsTotal, &out.BytesTotal, &out.PacketsTotal,
 		&out.TCPFlags.SYN, &out.TCPFlags.ACK, &out.TCPFlags.RST,
 	)
@@ -78,7 +88,7 @@ WHERE observed_at >= $1`, since).Scan(
 	}
 
 	err = s.pool.QueryRow(ctx, `
-SELECT COUNT(*) FROM incidents WHERE created_at >= $1`, since).Scan(&out.IncidentsTotal)
+SELECT COUNT(*) FROM incidents WHERE organization_id = $1 AND created_at >= $2`, orgID, since).Scan(&out.IncidentsTotal)
 	if err != nil {
 		return OverviewStats{}, fmt.Errorf("overview incident total: %w", err)
 	}
@@ -86,8 +96,8 @@ SELECT COUNT(*) FROM incidents WHERE created_at >= $1`, since).Scan(&out.Inciden
 	rows, err := s.pool.Query(ctx, `
 SELECT severity, COUNT(*)
 FROM incidents
-WHERE created_at >= $1
-GROUP BY severity`, since)
+WHERE organization_id = $1 AND created_at >= $2
+GROUP BY severity`, orgID, since)
 	if err != nil {
 		return OverviewStats{}, fmt.Errorf("overview incidents by severity: %w", err)
 	}
@@ -107,9 +117,9 @@ GROUP BY severity`, since)
 	prows, err := s.pool.Query(ctx, `
 SELECT protocol, COUNT(*), COALESCE(SUM(total_bytes), 0), COALESCE(SUM(total_packets), 0)
 FROM network_flows
-WHERE observed_at >= $1
+WHERE organization_id = $1 AND observed_at >= $2
 GROUP BY protocol
-ORDER BY COUNT(*) DESC, protocol ASC`, since)
+ORDER BY COUNT(*) DESC, protocol ASC`, orgID, since)
 	if err != nil {
 		return OverviewStats{}, fmt.Errorf("overview protocols: %w", err)
 	}
@@ -125,7 +135,7 @@ ORDER BY COUNT(*) DESC, protocol ASC`, since)
 		return OverviewStats{}, err
 	}
 
-	sensors, err := s.loadSensorActivity(ctx, time.Now().UTC())
+	sensors, err := s.loadSensorActivityByOrg(ctx, orgID, time.Now().UTC())
 	if err != nil {
 		return OverviewStats{}, err
 	}
@@ -133,9 +143,7 @@ ORDER BY COUNT(*) DESC, protocol ASC`, since)
 	return out, nil
 }
 
-// loadSensorActivity derives sensor liveness from network_flows.observed_at (batch timestamp).
-// Lookback is 24h so the query can use network_flows_observed_at_idx.
-func (s *Store) loadSensorActivity(ctx context.Context, now time.Time) ([]SensorActivity, error) {
+func (s *Store) loadSensorActivityByOrg(ctx context.Context, orgID uuid.UUID, now time.Time) ([]SensorActivity, error) {
 	now = now.UTC()
 	since5m := now.Add(-5 * time.Minute)
 	since24h := now.Add(-24 * time.Hour)
@@ -143,11 +151,11 @@ func (s *Store) loadSensorActivity(ctx context.Context, now time.Time) ([]Sensor
 	rows, err := s.pool.Query(ctx, `
 SELECT sensor_id,
        MAX(observed_at) AS last_batch_at,
-       COUNT(*) FILTER (WHERE observed_at >= $1) AS flows_last_5m
+       COUNT(*) FILTER (WHERE observed_at >= $2) AS flows_last_5m
 FROM network_flows
-WHERE observed_at >= $2
+WHERE organization_id = $1 AND observed_at >= $3
 GROUP BY sensor_id
-ORDER BY last_batch_at DESC, sensor_id ASC`, since5m, since24h)
+ORDER BY last_batch_at DESC, sensor_id ASC`, orgID, since5m, since24h)
 	if err != nil {
 		return nil, fmt.Errorf("sensor activity: %w", err)
 	}
@@ -185,8 +193,16 @@ func ClassifySensorActivity(now, lastBatchAt time.Time) string {
 }
 
 // LoadMinuteBuckets returns sparse UTC minute aggregates in [since, until).
-// Callers fill empty minutes. Uses epoch flooring so buckets are timezone-stable.
+// Deprecated for multi-tenant: use LoadMinuteBucketsByOrg.
 func (s *Store) LoadMinuteBuckets(ctx context.Context, since, until time.Time) ([]MinuteBucket, error) {
+	return s.LoadMinuteBucketsByOrg(ctx, uuid.Nil, since, until)
+}
+
+// LoadMinuteBucketsByOrg returns sparse UTC minute aggregates for one organization.
+func (s *Store) LoadMinuteBucketsByOrg(ctx context.Context, orgID uuid.UUID, since, until time.Time) ([]MinuteBucket, error) {
+	if orgID == uuid.Nil {
+		return nil, fmt.Errorf("organization_id is required")
+	}
 	since = since.UTC()
 	until = until.UTC()
 	rows, err := s.pool.Query(ctx, `
@@ -195,9 +211,9 @@ SELECT to_timestamp(floor(extract(epoch FROM observed_at) / 60) * 60) AS minute,
        COALESCE(SUM(total_packets), 0)::bigint,
        COALESCE(SUM(total_bytes), 0)::bigint
 FROM network_flows
-WHERE observed_at >= $1 AND observed_at < $2
+WHERE organization_id = $1 AND observed_at >= $2 AND observed_at < $3
 GROUP BY 1
-ORDER BY 1 ASC`, since, until)
+ORDER BY 1 ASC`, orgID, since, until)
 	if err != nil {
 		return nil, fmt.Errorf("minute buckets: %w", err)
 	}

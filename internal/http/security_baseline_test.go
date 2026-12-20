@@ -26,7 +26,11 @@ import (
 
 type baselineFlowStore struct{}
 
-func (baselineFlowStore) ListRecentFlows(ctx context.Context, limit, offset int) ([]postgres.FlowListItem, int64, error) {
+func (baselineFlowStore) ListRecentFlowsByOrg(ctx context.Context, orgID uuid.UUID, limit, offset int) ([]postgres.FlowListItem, int64, error) {
+	_ = ctx
+	_ = orgID
+	_ = limit
+	_ = offset
 	return nil, 0, nil
 }
 
@@ -45,7 +49,7 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 	id := uuid.New()
 	incStore := &incidentMem{items: map[uuid.UUID]domain.Incident{
 		id: {
-			ID: id, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
+			ID: id, OrganizationID: testPersonalOrgID, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
 			SrcIP: netip.MustParseAddr("192.168.1.50"), DstIP: netip.MustParseAddr("10.0.0.5"),
 			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
 			MLConfidence: 0.9, AgentVerdict: "ddos", RecommendedAction: "check",
@@ -61,7 +65,7 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 	}, nil)
 	t.Cleanup(hub.Shutdown)
 
-	r := httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:          cfg,
 		DB:              dbOK{},
 		FlowEnqueuer:    &memQueue{},
@@ -76,8 +80,9 @@ func baselineRouter(t *testing.T) (http.Handler, string) {
 		AuthService:     authSvc,
 		TelegramService: tgSvc,
 		Realtime:        hub,
-	})
-	return r, token
+	}
+	wireTestHTTPBase(&deps)
+	return httpapi.NewRouter(deps), token
 }
 
 func TestSecurityBaselineProtectedEndpointsRequireSession(t *testing.T) {
@@ -232,14 +237,15 @@ func TestSecurityBaselineWebSocketAuth(t *testing.T) {
 	}, nil)
 	defer hub.Shutdown()
 
-	r := httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:       cfg,
 		DB:           dbOK{},
 		FlowEnqueuer: &memQueue{},
 		AuthService:  authSvc,
 		Realtime:     hub,
-	})
-	srv := httptest.NewServer(r)
+	}
+	wireTestHTTPBase(&deps)
+	srv := httptest.NewServer(httpapi.NewRouter(deps))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/stream"

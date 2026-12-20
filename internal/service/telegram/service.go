@@ -48,9 +48,15 @@ type TxConsumer func(
 	now time.Time,
 ) (domain.UserTelegramLink, error)
 
+// ConsentWithdrawer records Telegram personal-data consent withdrawal.
+type ConsentWithdrawer interface {
+	WithdrawPersonalDataConsent(ctx context.Context, userID uuid.UUID) error
+}
+
 // Service issues one-time link tokens and consumes them for Telegram binding.
 type Service struct {
 	Store        LinkStore
+	Consent      ConsentWithdrawer
 	BotUsername  string
 	LinkTokenTTL time.Duration
 	Now          func() time.Time
@@ -159,8 +165,10 @@ func (s *Service) Unlink(ctx context.Context, userID uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.Store.CancelPendingTelegramDeliveriesForUser(ctx, userID)
-	return err
+	if _, err = s.Store.CancelPendingTelegramDeliveriesForUser(ctx, userID); err != nil {
+		return err
+	}
+	return s.withdrawConsent(ctx, userID)
 }
 
 // GetLinkStatusByTelegramUserID is used by the bot /status command (identity from Update only).
@@ -205,8 +213,18 @@ func (s *Service) UnlinkByTelegramUserID(ctx context.Context, telegramUserID int
 		if _, cerr := s.Store.CancelPendingTelegramDeliveriesForUser(ctx, link.UserID); cerr != nil {
 			return true, cerr
 		}
+		if cerr := s.withdrawConsent(ctx, link.UserID); cerr != nil {
+			return true, cerr
+		}
 	}
 	return n > 0, nil
+}
+
+func (s *Service) withdrawConsent(ctx context.Context, userID uuid.UUID) error {
+	if s.Consent == nil {
+		return nil
+	}
+	return s.Consent.WithdrawPersonalDataConsent(ctx, userID)
 }
 
 // NotificationSettingsView is the API-facing settings snapshot for the current user.

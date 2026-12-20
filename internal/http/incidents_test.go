@@ -26,6 +26,9 @@ type incidentMem struct {
 func (m *incidentMem) ListIncidents(ctx context.Context, f postgres.IncidentListFilter) ([]domain.Incident, int64, error) {
 	var out []domain.Incident
 	for _, inc := range m.items {
+		if f.OrganizationID != uuid.Nil && inc.OrganizationID != f.OrganizationID {
+			continue
+		}
 		if f.Severity != nil && inc.Severity != *f.Severity {
 			continue
 		}
@@ -44,17 +47,19 @@ func (m *incidentMem) ListIncidents(ctx context.Context, f postgres.IncidentList
 	return out, int64(len(out)), nil
 }
 
-func (m *incidentMem) GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incident, error) {
+func (m *incidentMem) GetIncidentByOrgAndID(ctx context.Context, orgID, id uuid.UUID) (domain.Incident, error) {
+	_ = ctx
 	inc, ok := m.items[id]
-	if !ok {
+	if !ok || inc.OrganizationID != orgID {
 		return domain.Incident{}, pgx.ErrNoRows
 	}
 	return inc, nil
 }
 
-func (m *incidentMem) UpdateIncidentStatus(ctx context.Context, id uuid.UUID, status string) (domain.Incident, error) {
+func (m *incidentMem) UpdateIncidentStatusInOrg(ctx context.Context, orgID, id uuid.UUID, status string) (domain.Incident, error) {
+	_ = ctx
 	inc, ok := m.items[id]
-	if !ok {
+	if !ok || inc.OrganizationID != orgID {
 		return domain.Incident{}, pgx.ErrNoRows
 	}
 	inc.Status = status
@@ -66,13 +71,15 @@ func incidentsRouter(t *testing.T, store *incidentMem) (http.Handler, *authsvc.S
 	t.Helper()
 	cfg := testAuthConfig()
 	authSvc := newTestAuthService(t)
-	return httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:          cfg,
 		DB:              dbOK{},
 		FlowEnqueuer:    &memQueue{},
 		IncidentService: incidents.NewService(store),
 		AuthService:     authSvc,
-	}), authSvc
+	}
+	wireTestHTTPBase(&deps)
+	return httpapi.NewRouter(deps), authSvc
 }
 
 func TestIncidentsListPaginationValidation(t *testing.T) {
@@ -91,7 +98,7 @@ func TestIncidentsListAndGetAndPatch(t *testing.T) {
 	flowID := uuid.New()
 	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
 		id: {
-			ID: id, FlowID: &flowID, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
+			ID: id, OrganizationID: testPersonalOrgID, FlowID: &flowID, CreatedAt: time.Date(2026, 10, 9, 14, 30, 0, 0, time.UTC),
 			SrcIP: netip.MustParseAddr("192.168.1.50"), DstIP: netip.MustParseAddr("10.0.0.5"),
 			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
 			MLConfidence: 0.9, AgentVerdict: "ddos", RecommendedAction: "check",
@@ -184,7 +191,7 @@ func TestIncidentsExportCSV(t *testing.T) {
 	mac := "00:11:22:33:44:55"
 	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
 		id: {
-			ID: id, CreatedAt: time.Date(2026, 4, 4, 12, 0, 0, 0, time.UTC),
+			ID: id, OrganizationID: testPersonalOrgID, CreatedAt: time.Date(2026, 4, 4, 12, 0, 0, 0, time.UTC),
 			SrcIP: netip.MustParseAddr("10.0.0.1"), SrcMAC: &mac,
 			DstIP: netip.MustParseAddr("10.0.0.2"),
 			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
@@ -248,13 +255,13 @@ func TestIncidentsListWindowFilter(t *testing.T) {
 	staleID := uuid.New()
 	store := &incidentMem{items: map[uuid.UUID]domain.Incident{
 		freshID: {
-			ID: freshID, CreatedAt: now.Add(-5 * time.Minute),
+			ID: freshID, OrganizationID: testPersonalOrgID, CreatedAt: now.Add(-5 * time.Minute),
 			SrcIP: netip.MustParseAddr("10.0.0.1"), DstIP: netip.MustParseAddr("10.0.0.2"),
 			AttackClass: domain.AttackDDoS, Severity: domain.SeverityCritical, Status: domain.StatusOpen,
 			MLConfidence: 0.9, AgentVerdict: "v", RecommendedAction: "a",
 		},
 		staleID: {
-			ID: staleID, CreatedAt: now.Add(-3 * time.Hour),
+			ID: staleID, OrganizationID: testPersonalOrgID, CreatedAt: now.Add(-3 * time.Hour),
 			SrcIP: netip.MustParseAddr("10.0.0.3"), DstIP: netip.MustParseAddr("10.0.0.4"),
 			AttackClass: domain.AttackPortScan, Severity: domain.SeverityLow, Status: domain.StatusOpen,
 			MLConfidence: 0.5, AgentVerdict: "v", RecommendedAction: "a",

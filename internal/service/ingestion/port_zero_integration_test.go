@@ -7,11 +7,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
 	"github.com/Network-Detection-and-Response/backend/internal/service/ingestion"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 )
 
@@ -31,6 +33,7 @@ func TestIngestionPersistsICMPAndFloodPortZero(t *testing.T) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	defer pool.Close()
+	defer testdb.Hold(t, pool)()
 
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -40,8 +43,14 @@ func TestIngestionPersistsICMPAndFloodPortZero(t *testing.T) {
 	mig := filepath.Join(root, "migrations")
 	cmd := exec.Command("goose", "-dir", mig, "postgres", dbURL, "up")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		outStr := string(out)
+		if strings.Contains(outStr, "already exists") || strings.Contains(outStr, "duplicate key") {
+			t.Skipf("goose up: database schema conflict: %v\n%s", err, outStr)
+		}
 		t.Fatalf("goose up: %v\n%s", err, out)
 	}
+
+	ensureIntegrationLegacyBootstrap(t, ctx, pool)
 
 	store := postgres.NewStore(pool)
 	svc := ingestion.NewService(store, ingestion.Options{})
@@ -83,6 +92,7 @@ func TestIngestionPersistsICMPAndFloodPortZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate: %v", err)
 	}
+	bindLegacyTenant(&job, legacyDeviceID(t, ctx, pool, job.SensorID))
 	if job.Flows[0].SrcPort != 0 || job.Flows[1].SrcPort != 0 {
 		t.Fatalf("expected port 0 flows, got %+v", job.Flows)
 	}

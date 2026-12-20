@@ -20,21 +20,25 @@ func (s *Store) InsertFlows(ctx context.Context, tx pgx.Tx, flows []domain.Flow)
 	batch := &pgx.Batch{}
 	const q = `
 INSERT INTO network_flows (
-    id, batch_id, sensor_id, observed_at,
+    id, batch_id, sensor_id, organization_id, device_id, observed_at,
     src_ip, src_mac, dst_ip, dst_mac,
     src_port, dst_port, protocol,
     duration_ms, total_packets, total_bytes,
     tcp_syn, tcp_ack, tcp_rst
 ) VALUES (
-    $1,$2,$3,$4,
-    $5,$6,$7,$8,
-    $9,$10,$11,
-    $12,$13,$14,
-    $15,$16,$17
+    $1,$2,$3,$4,$5,$6,
+    $7,$8,$9,$10,
+    $11,$12,$13,
+    $14,$15,$16,
+    $17,$18,$19
 )`
 	for _, f := range flows {
+		var deviceID any
+		if f.DeviceID != uuid.Nil {
+			deviceID = f.DeviceID
+		}
 		batch.Queue(q,
-			f.ID, f.BatchID, f.SensorID, f.ObservedAt,
+			f.ID, f.BatchID, f.SensorID, f.OrganizationID, deviceID, f.ObservedAt,
 			f.SrcIP, f.SrcMAC, f.DstIP, f.DstMAC,
 			f.SrcPort, f.DstPort, f.Protocol,
 			f.DurationMs, f.TotalPackets, f.TotalBytes,
@@ -96,11 +100,22 @@ func (s *Store) CountFlowsByBatchID(ctx context.Context, batchID uuid.UUID) (int
 
 // CountRecentFlowsBySrcIP counts flows from srcIP with observed_at >= since (UTC).
 // Used as a simple historical aggregate for the decision agent context.
+// Prefer CountRecentFlowsBySrcIPInOrg for multi-tenant isolation.
 func (s *Store) CountRecentFlowsBySrcIP(ctx context.Context, srcIP netip.Addr, since time.Time) (int64, error) {
 	var n int64
 	err := s.pool.QueryRow(ctx,
 		`SELECT COUNT(*) FROM network_flows WHERE src_ip = $1 AND observed_at >= $2`,
 		srcIP, since.UTC(),
+	).Scan(&n)
+	return n, err
+}
+
+// CountRecentFlowsBySrcIPInOrg counts recent flows for one organization only.
+func (s *Store) CountRecentFlowsBySrcIPInOrg(ctx context.Context, orgID uuid.UUID, srcIP netip.Addr, since time.Time) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM network_flows WHERE organization_id = $1 AND src_ip = $2 AND observed_at >= $3`,
+		orgID, srcIP, since.UTC(),
 	).Scan(&n)
 	return n, err
 }
@@ -120,16 +135,25 @@ type FlowListItem struct {
 }
 
 // ListRecentFlows returns flows ordered by observed_at DESC, then id DESC for stable paging.
+// Deprecated for multi-tenant: use ListRecentFlowsByOrg.
 func (s *Store) ListRecentFlows(ctx context.Context, limit, offset int) ([]FlowListItem, int64, error) {
+	return s.ListRecentFlowsByOrg(ctx, uuid.Nil, limit, offset)
+}
+
+// ListRecentFlowsByOrg returns flows for one organization. orgID must be non-nil.
+func (s *Store) ListRecentFlowsByOrg(ctx context.Context, orgID uuid.UUID, limit, offset int) ([]FlowListItem, int64, error) {
 	if limit < 1 {
 		limit = 50
 	}
 	if offset < 0 {
 		offset = 0
 	}
+	if orgID == uuid.Nil {
+		return nil, 0, fmt.Errorf("organization_id is required")
+	}
 
 	var total int64
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_flows`).Scan(&total); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM network_flows WHERE organization_id = $1`, orgID).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count flows: %w", err)
 	}
 
@@ -138,10 +162,11 @@ SELECT id, sensor_id, observed_at,
        src_ip, dst_ip, src_port, dst_port, protocol,
        total_packets, total_bytes
 FROM network_flows
+WHERE organization_id = $1
 ORDER BY observed_at DESC, id DESC
-LIMIT $1 OFFSET $2`
+LIMIT $2 OFFSET $3`
 
-	rows, err := s.pool.Query(ctx, q, limit, offset)
+	rows, err := s.pool.Query(ctx, q, orgID, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list flows: %w", err)
 	}

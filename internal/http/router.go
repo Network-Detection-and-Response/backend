@@ -5,20 +5,25 @@ import (
 	"net/http"
 
 	"github.com/Network-Detection-and-Response/backend/internal/config"
+	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/http/handlers"
 	"github.com/Network-Detection-and-Response/backend/internal/http/middleware"
 	"github.com/Network-Detection-and-Response/backend/internal/http/response"
 	"github.com/Network-Detection-and-Response/backend/internal/realtime"
 	authsvc "github.com/Network-Detection-and-Response/backend/internal/service/auth"
 	cmdsvc "github.com/Network-Detection-and-Response/backend/internal/service/commands"
+	"github.com/Network-Detection-and-Response/backend/internal/service/devices"
 	"github.com/Network-Detection-and-Response/backend/internal/service/flows"
 	"github.com/Network-Detection-and-Response/backend/internal/service/incidents"
 	"github.com/Network-Detection-and-Response/backend/internal/service/isolationjobs"
+	legalsvc "github.com/Network-Detection-and-Response/backend/internal/service/legal"
+	"github.com/Network-Detection-and-Response/backend/internal/service/orgs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/pcapjobs"
 	"github.com/Network-Detection-and-Response/backend/internal/service/stats"
 	telegramsvc "github.com/Network-Detection-and-Response/backend/internal/service/telegram"
 	"github.com/Network-Detection-and-Response/backend/internal/service/topology"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // Dependencies wired into the HTTP layer.
@@ -32,10 +37,15 @@ type Dependencies struct {
 	TopologyService   *topology.Service
 	StatsService      *stats.Service
 	AuthService       *authsvc.Service
+	LegalService      *legalsvc.Service
 	TelegramService   *telegramsvc.Service
 	CommandService    *cmdsvc.Service
 	PCAPService       *pcapjobs.Service
 	IsolationService  *isolationjobs.Service
+	DeviceService     *devices.Service
+	OrgService        *orgs.Service
+	TenantResolver    middleware.TenantResolver
+	DeviceKeyResolver middleware.DeviceKeyResolver
 	Realtime          *realtime.Hub
 }
 
@@ -72,11 +82,20 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		})
 	}
 
-	// WebSocket: session required before upgrade (no URL-token bypass).
+	var requireTenant gin.HandlerFunc
+	if deps.TenantResolver != nil {
+		requireTenant = middleware.RequireTenant(deps.TenantResolver)
+	} else {
+		requireTenant = func(c *gin.Context) {
+			response.WriteError(c, http.StatusForbidden, "FORBIDDEN", "tenant resolution unavailable")
+		}
+	}
+
+	// WebSocket: session + tenant required before upgrade (no URL-token bypass).
 	if deps.Realtime != nil {
 		ws := &handlers.Stream{Hub: deps.Realtime}
 		if requireSession != nil {
-			r.GET("/ws/stream", requireSession, ws.Serve)
+			r.GET("/ws/stream", requireSession, requireTenant, ws.Serve)
 		} else {
 			r.GET("/ws/stream", rejectUnauthenticated, ws.Serve)
 		}
@@ -89,18 +108,43 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	}
 	v1 := r.Group("/api/v1")
 	{
-		// Sensor ingest + command plane: API key only — never require a user session cookie.
-		sensorKey := middleware.SensorAPIKey(deps.Config.SensorAPIKey)
-		v1.POST("/flows", sensorKey, flowHandlers.AcceptBatch)
+		// Sensor ingest + command plane: per-device API key (with legacy shared-key fallback).
+		var sensorAuth gin.HandlerFunc
+		if deps.DeviceKeyResolver != nil {
+			sensorAuth = middleware.SensorDeviceAuth(
+				deps.DeviceKeyResolver,
+				deps.Config.SensorAPIKey,
+				deps.Config.SensorLegacyAuthEnabled,
+			)
+		} else {
+			sensorAuth = middleware.SensorAPIKey(deps.Config.SensorAPIKey)
+		}
+		v1.POST("/flows", sensorAuth, flowHandlers.AcceptBatch)
 		if deps.CommandService != nil {
 			sc := &handlers.SensorCommands{Service: deps.CommandService}
-			v1.GET("/sensor/commands", sensorKey, sc.Poll)
-			v1.POST("/sensor/commands/:id/ack", sensorKey, sc.Ack)
-			v1.POST("/sensor/commands/:id/result", sensorKey, sc.Result)
+			v1.GET("/sensor/commands", sensorAuth, sc.Poll)
+			v1.POST("/sensor/commands/:id/ack", sensorAuth, sc.Ack)
+			v1.POST("/sensor/commands/:id/result", sensorAuth, sc.Result)
 		}
 		if deps.PCAPService != nil {
 			pcapH := &handlers.PCAP{Service: deps.PCAPService}
-			v1.POST("/sensor/pcap/:command_id/upload", sensorKey, pcapH.Upload)
+			v1.POST("/sensor/pcap/:command_id/upload", sensorAuth, pcapH.Upload)
+		}
+
+		// Public enrollment exchange (one-time token; rate limited).
+		if deps.DeviceService != nil {
+			devH := &handlers.Devices{Service: deps.DeviceService}
+			enrollLimiter := middleware.NewRateLimiter(30, deps.Config.AuthRateLimitWindow)
+			v1.POST("/devices/enroll",
+				middleware.LimitByIP(enrollLimiter, "enroll"),
+				devH.Enroll,
+			)
+		}
+
+		if deps.LegalService != nil {
+			legalH := &handlers.Legal{Service: deps.LegalService}
+			v1.GET("/legal/current", legalH.Current)
+			v1.GET("/legal/documents/:type", legalH.GetDocument)
 		}
 
 		if deps.AuthService != nil {
@@ -136,10 +180,10 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			}
 		}
 
-		// Dashboard / operator APIs: cookie session required.
+		// Dashboard / operator APIs: cookie session + organization membership required.
 		secured := v1.Group("")
 		if requireSession != nil {
-			secured.Use(requireSession)
+			secured.Use(requireSession, requireTenant)
 		} else {
 			secured.Use(rejectUnauthenticated)
 		}
@@ -150,7 +194,6 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		if deps.IncidentService != nil {
 			inc := &handlers.Incidents{Service: deps.IncidentService}
 			secured.GET("/incidents", inc.List)
-			// /export must be registered before /:id so "export" is not parsed as a UUID.
 			secured.GET("/incidents/export", inc.ExportCSV)
 			secured.GET("/incidents/:id", inc.Get)
 			secured.PATCH("/incidents/:id", csrf, inc.Patch)
@@ -164,8 +207,31 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			secured.GET("/stats/overview", st.Overview)
 			secured.GET("/stats/timeseries", st.Timeseries)
 		}
+		if deps.OrgService != nil {
+			orgH := &handlers.Organizations{Service: deps.OrgService}
+			secured.GET("/organizations/current", orgH.Current)
+			secured.GET("/organizations/current/members", orgH.Members)
+			secured.POST("/organizations/current/members", csrf, orgH.AddMember)
+			secured.PATCH("/organizations/current/members/:userId", csrf, orgH.UpdateMember)
+			secured.DELETE("/organizations/current/members/:userId", csrf, orgH.RemoveMember)
+		}
+		if deps.DeviceService != nil {
+			devH := &handlers.Devices{Service: deps.DeviceService}
+			secured.GET("/devices", devH.List)
+			secured.POST("/devices", csrf, middleware.RequireRole(domain.CanManageDevices), devH.Create)
+			secured.GET("/devices/:id", devH.Get)
+			secured.POST("/devices/:id/enrollment-tokens", csrf, middleware.RequireRole(domain.CanManageDevices), devH.CreateEnrollmentToken)
+			secured.POST("/devices/:id/enrollment-tokens/revoke-pending", csrf, middleware.RequireRole(domain.CanManageDevices), devH.RevokePendingEnrollment)
+			secured.POST("/devices/:id/revoke", csrf, middleware.RequireRole(domain.CanManageDevices), devH.Revoke)
+			secured.POST("/devices/:id/api-keys/rotate", csrf, middleware.RequireRole(domain.CanManageDevices), devH.RotateAPIKey)
+		}
+		if deps.LegalService != nil {
+			legalH := &handlers.Legal{Service: deps.LegalService}
+			secured.GET("/legal/status", legalH.Status)
+			secured.POST("/legal/accept", csrf, legalH.Reaccept)
+		}
 		if deps.TelegramService != nil {
-			tg := &handlers.Telegram{Service: deps.TelegramService}
+			tg := &handlers.Telegram{Service: deps.TelegramService, Legal: deps.LegalService}
 			secured.POST("/telegram/link-token", csrf, tg.CreateLinkToken)
 			secured.GET("/telegram/link", tg.GetLink)
 			secured.DELETE("/telegram/link", csrf, tg.DeleteLink)
@@ -224,4 +290,13 @@ func requestLogger(log *slog.Logger) gin.HandlerFunc {
 			"client_ip", c.ClientIP(),
 		)
 	}
+}
+
+// TenantResolverAdapter adapts postgres store for middleware.TenantResolver.
+type TenantResolverAdapter struct {
+	ListFn func(c *gin.Context, userID uuid.UUID) ([]domain.OrganizationMembership, []domain.Organization, error)
+}
+
+func (a TenantResolverAdapter) ListActiveMembershipsByUserID(c *gin.Context, userID uuid.UUID) ([]domain.OrganizationMembership, []domain.Organization, error) {
+	return a.ListFn(c, userID)
 }

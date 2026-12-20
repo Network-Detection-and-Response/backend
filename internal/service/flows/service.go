@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/google/uuid"
 )
 
 var ErrValidation = fmt.Errorf("validation error")
@@ -17,13 +18,14 @@ const (
 
 // Store loads recent flow rows for the dashboard list.
 type Store interface {
-	ListRecentFlows(ctx context.Context, limit, offset int) ([]postgres.FlowListItem, int64, error)
+	ListRecentFlowsByOrg(ctx context.Context, orgID uuid.UUID, limit, offset int) ([]postgres.FlowListItem, int64, error)
 }
 
 // ListQuery is GET /api/v1/flows pagination.
 type ListQuery struct {
-	Limit  int
-	Offset int
+	OrganizationID uuid.UUID
+	Limit          int
+	Offset         int
 }
 
 // ListItem is the API-facing recent-flow row.
@@ -69,8 +71,11 @@ func (s *Service) List(ctx context.Context, q ListQuery) (ListResult, error) {
 	if q.Offset < 0 {
 		return ListResult{}, fmt.Errorf("%w: offset must be >= 0", ErrValidation)
 	}
+	if q.OrganizationID == uuid.Nil {
+		return ListResult{}, fmt.Errorf("%w: organization_id is required", ErrValidation)
+	}
 
-	rows, total, err := s.store.ListRecentFlows(ctx, limit, q.Offset)
+	rows, total, err := s.store.ListRecentFlowsByOrg(ctx, q.OrganizationID, limit, q.Offset)
 	if err != nil {
 		return ListResult{}, err
 	}

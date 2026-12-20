@@ -14,6 +14,7 @@ import (
 
 	"github.com/Network-Detection-and-Response/backend/internal/domain"
 	"github.com/Network-Detection-and-Response/backend/internal/repository/postgres"
+	"github.com/Network-Detection-and-Response/backend/internal/testdb"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -61,6 +62,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	defer pool.Close()
+	defer testdb.Hold(t, pool)()
 
 	// Apply migrations to the running empty/dev database. Do not drop the Docker volume.
 	runGoose(t, dbURL, "up")
@@ -76,43 +78,45 @@ func TestMigrationsAndRepositories(t *testing.T) {
 	srcIP := netip.MustParseAddr("192.168.1.50")
 	dstIP := netip.MustParseAddr("10.0.0.5")
 
-	srcNodeID := domain.MakeNodeID(&srcMAC, srcIP)
-	dstNodeID := domain.MakeNodeID(&dstMAC, dstIP)
+	orgID := domain.LegacyOrganizationID
+	srcNodeID := domain.MakeOrgNodeID(orgID, &srcMAC, srcIP)
+	dstNodeID := domain.MakeOrgNodeID(orgID, &dstMAC, dstIP)
 
 	err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 		if err := store.InsertFlows(ctx, tx, []domain.Flow{{
-			ID:           flowID,
-			BatchID:      batchID,
-			SensorID:     "core_switch_mirror",
-			ObservedAt:   now,
-			SrcIP:        srcIP,
-			SrcMAC:       &srcMAC,
-			DstIP:        dstIP,
-			DstMAC:       &dstMAC,
-			SrcPort:      54321,
-			DstPort:      443,
-			Protocol:     "TCP",
-			DurationMs:   1500,
-			TotalPackets: 45,
-			TotalBytes:   35000,
-			TCPFlags:     domain.TCPFlags{SYN: 1, ACK: 40, RST: 0},
+			ID:             flowID,
+			BatchID:        batchID,
+			SensorID:       "core_switch_mirror",
+			OrganizationID: orgID,
+			ObservedAt:     now,
+			SrcIP:          srcIP,
+			SrcMAC:         &srcMAC,
+			DstIP:          dstIP,
+			DstMAC:         &dstMAC,
+			SrcPort:        54321,
+			DstPort:        443,
+			Protocol:       "TCP",
+			DurationMs:     1500,
+			TotalPackets:   45,
+			TotalBytes:     35000,
+			TCPFlags:       domain.TCPFlags{SYN: 1, ACK: 40, RST: 0},
 		}}); err != nil {
 			return err
 		}
 		if err := store.UpsertNode(ctx, tx, domain.Node{
-			ID: srcNodeID, MACAddress: &srcMAC, IPAddress: srcIP,
+			ID: srcNodeID, OrganizationID: orgID, MACAddress: &srcMAC, IPAddress: srcIP,
 			FirstSeen: now, LastSeen: now,
 		}); err != nil {
 			return err
 		}
 		if err := store.UpsertNode(ctx, tx, domain.Node{
-			ID: dstNodeID, MACAddress: &dstMAC, IPAddress: dstIP,
+			ID: dstNodeID, OrganizationID: orgID, MACAddress: &dstMAC, IPAddress: dstIP,
 			FirstSeen: now, LastSeen: now,
 		}); err != nil {
 			return err
 		}
 		return store.UpsertEdge(ctx, tx, domain.Edge{
-			ID: uuid.New(), SourceNodeID: srcNodeID, TargetNodeID: dstNodeID,
+			ID: uuid.New(), OrganizationID: orgID, SourceNodeID: srcNodeID, TargetNodeID: dstNodeID,
 			Protocol: "TCP", TotalBytes: 35000, TotalPackets: 45, LastSeen: now,
 		})
 	})
@@ -128,7 +132,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 		t.Fatalf("unexpected flow: %+v", gotFlow)
 	}
 
-	nodes, err := store.ListNodes(ctx)
+	nodes, err := store.ListNodesByOrg(ctx, orgID)
 	if err != nil {
 		t.Fatalf("ListNodes: %v", err)
 	}
@@ -136,7 +140,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 		t.Fatalf("expected >=2 nodes, got %d", len(nodes))
 	}
 
-	edges, err := store.ListEdges(ctx)
+	edges, err := store.ListEdgesByOrg(ctx, orgID)
 	if err != nil {
 		t.Fatalf("ListEdges: %v", err)
 	}
@@ -147,14 +151,14 @@ func TestMigrationsAndRepositories(t *testing.T) {
 	// Second upsert accumulates counters.
 	err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 		return store.UpsertEdge(ctx, tx, domain.Edge{
-			ID: uuid.New(), SourceNodeID: srcNodeID, TargetNodeID: dstNodeID,
+			ID: uuid.New(), OrganizationID: orgID, SourceNodeID: srcNodeID, TargetNodeID: dstNodeID,
 			Protocol: "TCP", TotalBytes: 1000, TotalPackets: 5, LastSeen: now.Add(time.Second),
 		})
 	})
 	if err != nil {
 		t.Fatalf("edge upsert 2: %v", err)
 	}
-	edges, err = store.ListEdges(ctx)
+	edges, err = store.ListEdgesByOrg(ctx, orgID)
 	if err != nil {
 		t.Fatalf("ListEdges 2: %v", err)
 	}
@@ -177,14 +181,14 @@ func TestMigrationsAndRepositories(t *testing.T) {
 		u := uuid.New()
 		mac := fmt.Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", u[0], u[1], u[2], u[3], u[4], u[5])
 		ip := netip.AddrFrom4([4]byte{10, byte(u[6]), byte(u[7]), byte(u[8])})
-		nodeID := domain.MakeNodeID(&mac, ip)
+		nodeID := domain.MakeOrgNodeID(orgID, &mac, ip)
 		mid := now.Add(time.Hour)
 		early := now.Add(-2 * time.Hour)
 		late := now.Add(3 * time.Hour)
 
 		err := store.WithinTx(ctx, func(tx pgx.Tx) error {
 			return store.UpsertNode(ctx, tx, domain.Node{
-				ID: nodeID, MACAddress: &mac, IPAddress: ip,
+				ID: nodeID, OrganizationID: orgID, MACAddress: &mac, IPAddress: ip,
 				FirstSeen: mid, LastSeen: mid,
 			})
 		})
@@ -194,7 +198,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 
 		err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 			return store.UpsertNode(ctx, tx, domain.Node{
-				ID: nodeID, MACAddress: &mac, IPAddress: ip,
+				ID: nodeID, OrganizationID: orgID, MACAddress: &mac, IPAddress: ip,
 				FirstSeen: early, LastSeen: early,
 			})
 		})
@@ -204,7 +208,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 
 		err = store.WithinTx(ctx, func(tx pgx.Tx) error {
 			return store.UpsertNode(ctx, tx, domain.Node{
-				ID: nodeID, MACAddress: &mac, IPAddress: ip,
+				ID: nodeID, OrganizationID: orgID, MACAddress: &mac, IPAddress: ip,
 				FirstSeen: late, LastSeen: late,
 			})
 		})
@@ -212,7 +216,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 			t.Fatalf("newer observation upsert: %v", err)
 		}
 
-		nodes, err := store.ListNodes(ctx)
+		nodes, err := store.ListNodesByOrg(ctx, orgID)
 		if err != nil {
 			t.Fatalf("ListNodes: %v", err)
 		}
@@ -239,6 +243,7 @@ func TestMigrationsAndRepositories(t *testing.T) {
 	err = store.InsertIncident(ctx, nil, domain.Incident{
 		ID:                incID,
 		FlowID:            &fid,
+		OrganizationID:    orgID,
 		SrcIP:             srcIP,
 		SrcMAC:            &srcMAC,
 		DstIP:             dstIP,

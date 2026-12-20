@@ -27,13 +27,15 @@ func TestWebSocketStreamRequiresSession(t *testing.T) {
 
 	cfg := testAuthConfig()
 	authSvc := newTestAuthService(t)
-	router := httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:       cfg,
 		FlowEnqueuer: &memQueue{},
 		DB:           dbOK{},
 		Realtime:     hub,
 		AuthService:  authSvc,
-	})
+	}
+	wireTestHTTPBase(&deps)
+	router := httpapi.NewRouter(deps)
 
 	srv := httptest.NewServer(router)
 	defer srv.Close()
@@ -61,13 +63,15 @@ func TestWebSocketStreamEnvelopeAndDisconnect(t *testing.T) {
 	cfg := testAuthConfig()
 	authSvc := newTestAuthService(t)
 	token := registerSession(t, authSvc)
-	router := httpapi.NewRouter(httpapi.Dependencies{
+	deps := httpapi.Dependencies{
 		Config:       cfg,
 		FlowEnqueuer: &memQueue{},
 		DB:           dbOK{},
 		Realtime:     hub,
 		AuthService:  authSvc,
-	})
+	}
+	wireTestHTTPBase(&deps)
+	router := httpapi.NewRouter(deps)
 
 	srv := httptest.NewServer(router)
 	defer srv.Close()
@@ -82,16 +86,17 @@ func TestWebSocketStreamEnvelopeAndDisconnect(t *testing.T) {
 	}
 
 	inc := domain.Incident{
-		ID:          uuid.MustParse("22222222-2222-2222-2222-222222222222"),
-		Severity:    domain.SeverityHigh,
-		AttackClass: domain.AttackPortScan,
-		Status:      domain.StatusOpen,
+		ID:             uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+		OrganizationID: testPersonalOrgID,
+		Severity:       domain.SeverityHigh,
+		AttackClass:    domain.AttackPortScan,
+		Status:         domain.StatusOpen,
 	}
 	evt, err := realtime.IncidentAlertEvent(inc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.Publish(evt)
+	hub.PublishToOrg(testPersonalOrgID, evt)
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, msg, err := conn.ReadMessage()

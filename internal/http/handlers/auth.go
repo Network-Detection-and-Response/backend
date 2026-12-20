@@ -22,10 +22,12 @@ type Auth struct {
 }
 
 type registerRequest struct {
-	Name     string `json:"name"`
-	Nickname string `json:"nickname"`
-	Login    string `json:"login"`
-	Password string `json:"password"`
+	Name                  string `json:"name"`
+	Nickname              string `json:"nickname"`
+	Login                 string `json:"login"`
+	Password              string `json:"password"`
+	AcceptedUserAgreement bool   `json:"accepted_user_agreement"`
+	UserAgreementVersion  string `json:"user_agreement_version"`
 }
 
 type loginRequest struct {
@@ -59,7 +61,10 @@ func (h *Auth) Register(c *gin.Context) {
 		return
 	}
 
-	result, fieldErrs, err := h.Service.Register(c.Request.Context(), req.Name, req.Nickname, req.Login, req.Password)
+	result, fieldErrs, err := h.Service.Register(c.Request.Context(), req.Name, req.Nickname, req.Login, req.Password, authsvc.RegisterAcceptance{
+		AcceptedUserAgreement: req.AcceptedUserAgreement,
+		UserAgreementVersion:  req.UserAgreementVersion,
+	})
 	if len(fieldErrs) > 0 {
 		status := http.StatusBadRequest
 		if errors.Is(err, authsvc.ErrLoginConflict) {

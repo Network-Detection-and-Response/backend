@@ -3,14 +3,16 @@ package realtime
 import (
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
 // Client is one dashboard WebSocket connection with a bounded outbound buffer.
 type Client struct {
-	hub  *Hub
-	conn *websocket.Conn
-	send chan []byte
+	hub            *Hub
+	conn           *websocket.Conn
+	send           chan []byte
+	OrganizationID uuid.UUID
 }
 
 func (c *Client) readPump() {

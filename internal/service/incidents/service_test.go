@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var testOrgID = uuid.MustParse("00000000-0000-4000-8000-000000000099")
+
 type memStore struct {
 	items map[uuid.UUID]domain.Incident
 }
@@ -29,6 +31,9 @@ func newMemStore(incs ...domain.Incident) *memStore {
 func (m *memStore) ListIncidents(ctx context.Context, f postgres.IncidentListFilter) ([]domain.Incident, int64, error) {
 	var out []domain.Incident
 	for _, inc := range m.items {
+		if f.OrganizationID != uuid.Nil && inc.OrganizationID != f.OrganizationID {
+			continue
+		}
 		if f.Severity != nil && inc.Severity != *f.Severity {
 			continue
 		}
@@ -47,17 +52,19 @@ func (m *memStore) ListIncidents(ctx context.Context, f postgres.IncidentListFil
 	return out, int64(len(out)), nil
 }
 
-func (m *memStore) GetIncidentByID(ctx context.Context, id uuid.UUID) (domain.Incident, error) {
+func (m *memStore) GetIncidentByOrgAndID(ctx context.Context, orgID, id uuid.UUID) (domain.Incident, error) {
+	_ = ctx
 	inc, ok := m.items[id]
-	if !ok {
+	if !ok || inc.OrganizationID != orgID {
 		return domain.Incident{}, pgx.ErrNoRows
 	}
 	return inc, nil
 }
 
-func (m *memStore) UpdateIncidentStatus(ctx context.Context, id uuid.UUID, status string) (domain.Incident, error) {
+func (m *memStore) UpdateIncidentStatusInOrg(ctx context.Context, orgID, id uuid.UUID, status string) (domain.Incident, error) {
+	_ = ctx
 	inc, ok := m.items[id]
-	if !ok {
+	if !ok || inc.OrganizationID != orgID {
 		return domain.Incident{}, pgx.ErrNoRows
 	}
 	inc.Status = status
@@ -67,7 +74,7 @@ func (m *memStore) UpdateIncidentStatus(ctx context.Context, id uuid.UUID, statu
 
 func sampleIncident(status, severity string) domain.Incident {
 	return domain.Incident{
-		ID: uuid.New(), CreatedAt: time.Now().UTC(),
+		ID: uuid.New(), OrganizationID: testOrgID, CreatedAt: time.Now().UTC(),
 		SrcIP: netip.MustParseAddr("1.1.1.1"), DstIP: netip.MustParseAddr("2.2.2.2"),
 		AttackClass: domain.AttackPortScan, Severity: severity, Status: status,
 		MLConfidence: 0.7, AgentVerdict: "v", RecommendedAction: "a",
@@ -76,7 +83,7 @@ func sampleIncident(status, severity string) domain.Incident {
 
 func TestListCapsHugePageSize(t *testing.T) {
 	svc := incidents.NewService(newMemStore())
-	res, err := svc.List(context.Background(), incidents.ListQuery{Page: 1, PageSize: 101})
+	res, err := svc.List(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Page: 1, PageSize: 101})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +97,7 @@ func TestExportRespectsFilters(t *testing.T) {
 	low := sampleIncident(domain.StatusOpen, domain.SeverityLow)
 	svc := incidents.NewService(newMemStore(crit, low))
 
-	res, err := svc.Export(context.Background(), incidents.ListQuery{Severity: domain.SeverityCritical})
+	res, err := svc.Export(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Severity: domain.SeverityCritical})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +111,7 @@ func TestExportRespectsFilters(t *testing.T) {
 
 func TestExportRejectsInvalidSeverity(t *testing.T) {
 	svc := incidents.NewService(newMemStore())
-	_, err := svc.Export(context.Background(), incidents.ListQuery{Severity: "NOPE"})
+	_, err := svc.Export(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Severity: "NOPE"})
 	if err == nil || !errors.Is(err, incidents.ErrValidation) {
 		t.Fatalf("err=%v", err)
 	}
@@ -113,14 +120,14 @@ func TestExportRejectsInvalidSeverity(t *testing.T) {
 func TestPatchStatusTransition(t *testing.T) {
 	inc := sampleIncident(domain.StatusOpen, domain.SeverityHigh)
 	svc := incidents.NewService(newMemStore(inc))
-	updated, err := svc.PatchStatus(context.Background(), inc.ID, domain.StatusAcknowledged)
+	updated, err := svc.PatchStatus(context.Background(), testOrgID, inc.ID, domain.StatusAcknowledged)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated.Status != domain.StatusAcknowledged {
 		t.Fatalf("status=%s", updated.Status)
 	}
-	_, err = svc.PatchStatus(context.Background(), inc.ID, domain.StatusOpen)
+	_, err = svc.PatchStatus(context.Background(), testOrgID, inc.ID, domain.StatusOpen)
 	if err == nil {
 		t.Fatal("OPEN patch must fail")
 	}
@@ -150,7 +157,7 @@ func TestListWindowFiltersByCreatedAt(t *testing.T) {
 		{"", 3}, // missing window = no time restriction
 	}
 	for _, tc := range cases {
-		res, err := svc.List(context.Background(), incidents.ListQuery{Page: 1, PageSize: 20, Window: tc.window})
+		res, err := svc.List(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Page: 1, PageSize: 20, Window: tc.window})
 		if err != nil {
 			t.Fatalf("window=%q: %v", tc.window, err)
 		}
@@ -162,7 +169,7 @@ func TestListWindowFiltersByCreatedAt(t *testing.T) {
 
 func TestListWindowInvalid(t *testing.T) {
 	svc := incidents.NewService(newMemStore())
-	_, err := svc.List(context.Background(), incidents.ListQuery{Window: "nope"})
+	_, err := svc.List(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Window: "nope"})
 	if err == nil || !errors.Is(err, incidents.ErrValidation) {
 		t.Fatalf("err=%v", err)
 	}
@@ -184,7 +191,8 @@ func TestListWindowWithSeverityAndStatus(t *testing.T) {
 		func() time.Time { return now },
 	)
 	res, err := svc.List(context.Background(), incidents.ListQuery{
-		Page: 1, PageSize: 20,
+		OrganizationID: testOrgID,
+		Page:           1, PageSize: 20,
 		Window:   "1h",
 		Severity: domain.SeverityCritical,
 		Status:   domain.StatusOpen,
@@ -205,7 +213,7 @@ func TestListWindowBoundaryInclusive(t *testing.T) {
 	justBefore.CreatedAt = now.Add(-15*time.Minute - time.Nanosecond)
 
 	svc := incidents.NewServiceWithClock(newMemStore(exact, justBefore), func() time.Time { return now })
-	res, err := svc.List(context.Background(), incidents.ListQuery{Page: 1, PageSize: 20, Window: "15m"})
+	res, err := svc.List(context.Background(), incidents.ListQuery{OrganizationID: testOrgID, Page: 1, PageSize: 20, Window: "15m"})
 	if err != nil {
 		t.Fatal(err)
 	}

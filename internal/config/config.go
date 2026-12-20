@@ -17,6 +17,8 @@ type Config struct {
 	ShutdownTimeout            time.Duration
 	DatabaseURL                string
 	SensorAPIKey               string
+	SensorLegacyAuthEnabled    bool
+	EnrollmentTokenTTL         time.Duration
 	MLEnabled                  bool
 	MLServiceURL               string
 	MLTimeout                  time.Duration
@@ -67,6 +69,9 @@ type Config struct {
 	AuthRateLimitRegister int
 	AuthRateLimitLogin    int
 	AuthRateLimitWindow   time.Duration
+	// LegalAcceptanceRequired gates mandatory agreement acceptance at registration.
+	// Production default is false until operator details in legal drafts are filled.
+	LegalAcceptanceRequired bool
 	// Command plane / PCAP / Isolation
 	CommandDefaultTTL         time.Duration
 	CommandMaxTTL             time.Duration
@@ -94,7 +99,9 @@ func Load() (Config, error) {
 		IdleTimeout:           getDuration("HTTP_IDLE_TIMEOUT", 60*time.Second),
 		ShutdownTimeout:       getDuration("SHUTDOWN_TIMEOUT", 15*time.Second),
 		DatabaseURL:           strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		SensorAPIKey:          os.Getenv("SENSOR_API_KEY"),
+		SensorAPIKey:             os.Getenv("SENSOR_API_KEY"),
+		SensorLegacyAuthEnabled:  getBool("SENSOR_LEGACY_AUTH_ENABLED", true),
+		EnrollmentTokenTTL:       getDuration("ENROLLMENT_TOKEN_TTL", 10*time.Minute),
 		MLServiceURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("ML_SERVICE_URL")), "/"),
 		MLTimeout:             getDuration("ML_TIMEOUT", 5*time.Second),
 		AttackThreshold:       getFloat("ATTACK_THRESHOLD", 0.60),
@@ -144,6 +151,7 @@ func Load() (Config, error) {
 		AuthRateLimitRegister:      getInt("AUTH_RATE_LIMIT_REGISTER", 5),
 		AuthRateLimitLogin:         getInt("AUTH_RATE_LIMIT_LOGIN", 10),
 		AuthRateLimitWindow:        getDuration("AUTH_RATE_LIMIT_WINDOW", 15*time.Minute),
+		LegalAcceptanceRequired:    getBool("LEGAL_ACCEPTANCE_REQUIRED", false),
 		CommandDefaultTTL:          getDuration("COMMAND_DEFAULT_TTL", 5*time.Minute),
 		CommandMaxTTL:              getDuration("COMMAND_MAX_TTL", 30*time.Minute),
 		PCAPStorageDir:             strings.TrimSpace(os.Getenv("PCAP_STORAGE_DIR")), // empty → service default under OS temp / compose sets /var/lib/ndr/pcap
